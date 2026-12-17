@@ -14,10 +14,10 @@ func TestBuggifyFiresEveryVisitWhenOn(t *testing.T) {
 	start(s)
 
 	for range 10 {
-		if !s.buggify(n(0), "on") {
+		if !s.buggify("n0@1", "on") {
 			t.Fatal("a point that is on did not fire")
 		}
-		if s.buggify(n(0), "off") {
+		if s.buggify("n0@1", "off") {
 			t.Fatal("a point that is off fired")
 		}
 	}

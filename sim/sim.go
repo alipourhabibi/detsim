@@ -1,11 +1,11 @@
 package sim
 
 import (
-	"bytes"
 	"container/heap"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,6 +42,10 @@ type Config struct {
 
 	// StateRecs emits a state record when a StateReporter's string changes.
 	StateRecs bool
+
+	// OnFault says what a program fault means: FailRun, the default, or
+	// KillProcess.
+	OnFault FaultPolicy
 }
 
 func (c Config) String() string {
@@ -70,16 +74,21 @@ type Sim struct {
 	network *Network
 	effects Effects
 
-	machines map[sys.Addr]*node
+	machines map[sys.Addr]*machine
 	order    []sys.Addr       // machines in boot order
 	volumes  map[string]Store // by name
+
+	nextPid uint64
+	procs   map[uint64]*proc   // live processes by pid
+	byAddr  map[sys.Addr]*proc // live processes by address
+	plist   []*proc            // every process ever, in pid order; dead ones are skipped
 
 	invariants []Invariant
 
 	observers []Observer
 	hash      runHash
 	records   uint64            // records emitted, for Record.N
-	lastState map[string]string // last state record per identity, for StateRecs
+	lastState map[uint64]string // last state record per pid, for StateRecs
 
 	buggifyOn    map[string]bool // points on for this run, set by a Buggify input
 	buggifySeen  map[string]int  // times the code reached this point
@@ -95,12 +104,14 @@ func New(cfg Config) *Sim {
 		cfg:      cfg,
 		streams:  newStreams(cfg.Seed),
 		loader:   cfg.Loader,
-		machines: map[sys.Addr]*node{},
+		machines: map[sys.Addr]*machine{},
 		volumes:  map[string]Store{},
+		procs:    map[uint64]*proc{},
+		byAddr:   map[sys.Addr]*proc{},
 
 		observers: slices.Clone(cfg.Observers),
 		hash:      newRunHash(),
-		lastState: map[string]string{},
+		lastState: map[uint64]string{},
 
 		buggifyOn:    map[string]bool{},
 		buggifySeen:  map[string]int{},
@@ -126,7 +137,7 @@ func (s *Sim) volume(name string) Store {
 }
 
 // machine finds a machine for an input, or refuses the input.
-func (s *Sim) machine(m sys.Addr, what string) *node {
+func (s *Sim) machine(m sys.Addr, what string) *machine {
 	n, ok := s.machines[m]
 	if !ok {
 		s.refuse("", what, "no such machine "+string(m))
@@ -140,88 +151,10 @@ func (s *Sim) refuse(proc, what, reason string) {
 	s.emit(Record{Kind: RecRefused, Proc: proc, Name: what, Detail: reason})
 }
 
-// load builds a machine's root program and pushes its start event. If the
-// image can't load, the machine stays down until a Restart.
-func (s *Sim) load(n *node) {
-	var (
-		prog sys.Program
-		err  error
-	)
-	call := func() { prog, err = s.loader.Load(n.boot.Image, n.boot.Args) }
-	if perr := s.guard(ErrProgramFault, Event{Target: n.id}, call); perr != nil {
-		s.stepErr = perr
-		return
-	}
-	if err == nil && prog == nil {
-		s.stepErr = fmt.Errorf("%w: Load(%q) gave no program and no error", ErrHarnessPanic, n.boot.Image)
-		return
-	}
-	if err != nil {
-		s.refuse(n.ident, "start", err.Error())
-		n.status = Crashed
-		n.epoch++ // odd: down
-		return
-	}
-	n.handler = prog
-	s.push(Event{At: s.now, Kind: EvStart, Target: n.id, DstID: n.ident, Epoch: n.epoch})
-}
-
-// start brings up a machine that Boot just made.
-func (s *Sim) start(n *node) {
-	n.status, n.epoch = Healthy, 0
-	s.load(n)
-}
-
-// reboot brings a down machine back: a new incarnation, a fresh program, and
-// OnStart.
-func (s *Sim) reboot(n *node) {
-	n.reboot()
-	n.rand.r = s.streams.proc(n.ident)
-	s.emit(Record{Kind: RecRestarted, Proc: n.ident, Name: string(n.id)})
-	s.load(n)
-}
-
-// crash is the Crash input and CrashMachine both. why goes in the record.
-func (s *Sim) crash(id sys.Addr, downtime Duration, why string) {
-	n := s.machines[id]
-	held, lost, ok := n.crash()
-	if !ok {
-		s.refuse(n.ident, "crash", "already down")
-		return
-	}
-	s.emit(Record{Kind: RecMachineCrash, Proc: n.ident, Name: string(id), Detail: why})
-	for _, e := range held {
-		s.dropped(e, "process gone")
-	}
-	if lost > 0 {
-		s.emit(Record{Kind: RecRollback, Proc: n.ident, Name: string(id), Detail: fmt.Sprintf("%d keys lost", lost)})
-	}
-	if downtime > 0 {
-		// the epoch is the down token: a manual Restart in between makes
-		// this one stale.
-		s.push(Event{At: s.now.Add(downtime), Kind: EvRestart, Target: id, DstID: n.ident, Epoch: n.epoch})
-	}
-}
-
-// resume unfreezes n and requeues what waited. false if it is not paused, or
-// token is from another pause.
-func (s *Sim) resume(n *node, token uint64) bool {
-	events, ok := n.resume(token)
-	if !ok {
-		return false
-	}
-	s.emit(Record{Kind: RecResumed, Name: string(n.id)})
-	for _, e := range events {
-		s.requeue(e)
-	}
-	return true
-}
-
-func (s *Sim) pushTimer(node sys.Addr, name string, at Time, token uint64) uint64 {
-	n := s.machines[node]
+func (s *Sim) pushTimer(p *proc, name string, at Time, token uint64) uint64 {
 	return s.push(Event{
-		At: at, Kind: EvTimer, Target: node, DstID: n.ident,
-		Epoch: n.epoch, Token: token, Name: name,
+		At: at, Kind: EvTimer, Pid: p.pid, Target: p.addr, DstID: p.ident,
+		Token: token, Name: name,
 	})
 }
 
@@ -297,17 +230,9 @@ func (s *Sim) Workload() Rand {
 	return s.streams.workload
 }
 
-// Program returns the program of a machine's root, for assertions. nil while
-// the machine is down or does not exist. Read only: calling into it outside a
-// callback has no Ctx.
-//
-// Every invariant has to decide what a nil program means for it. "At most one
-// leader" skips crashed nodes, since a dead node has no opinion. "A majority is
-// reachable" counts them, since their absence is the point. There is no default
-// that is right for both.
-func (s *Sim) Program(id sys.Addr) sys.Program {
-	if n, ok := s.machines[id]; ok {
-		return n.handler
+func (s *Sim) Program(a sys.Addr) sys.Program {
+	if p := s.byAddr[a]; p != nil {
+		return p.prog
 	}
 	return nil
 }
@@ -338,20 +263,12 @@ func (s *Sim) Status(id sys.Addr) Status {
 	return s.node(id).status
 }
 
-func (s *Sim) node(id sys.Addr) *node {
-	n, ok := s.machines[id]
+func (s *Sim) node(id sys.Addr) *machine {
+	m, ok := s.machines[id]
 	if !ok {
 		panic(fmt.Sprintf("sim: machine %s does not exist in sim", id))
 	}
-	return n
-}
-
-func (s *Sim) nodeRand(id sys.Addr) Rand {
-	return s.node(id).rand
-}
-
-func (s *Sim) nodeNow(id sys.Addr) Time {
-	return s.node(id).clock.now(s.now)
+	return m
 }
 
 // push is the ONLY function that inserts into the heap. It stamps Seq and
@@ -422,23 +339,22 @@ func (s *Sim) run() (bool, error) {
 // dispatch handles one popped event: applies an input, drops or defers it, or
 // runs one turn. 3.3.
 func (s *Sim) dispatch(evt Event) error {
+	s.stepErr = nil
 	switch evt.Kind {
 	case EvInput:
 		s.emit(Record{Kind: RecInput, Name: evt.In.String()})
-		s.stepErr = nil
-		if err := s.guard(ErrHarnessPanic, evt, func() { evt.In.apply(s) }); err != nil {
+		if err := s.guard(ErrHarnessPanic, "", func() { evt.In.apply(s) }); err != nil {
 			return err
 		}
 		return s.stepErr
 
 	case EvRestart:
-		n := s.machines[evt.Target]
-		if n.status != Crashed || n.epoch != evt.Epoch {
+		m := s.machines[evt.Target]
+		if m.status != Crashed || m.downToken != evt.Epoch {
 			s.dropped(evt, "restart superseded")
 			return nil
 		}
-		s.stepErr = nil
-		s.reboot(n)
+		s.reboot(m)
 		return s.stepErr
 
 	case EvResume:
@@ -448,11 +364,12 @@ func (s *Sim) dispatch(evt Event) error {
 		return nil
 	}
 
+	src, dst := machineOf(evt.Source), machineOf(evt.Target)
 	if evt.Target == sys.Outside {
 		switch {
-		case evt.Conn != s.network.link(evt.Source, evt.Target).epoch:
+		case evt.Conn != s.network.link(src, dst).epoch:
 			s.dropped(evt, "connection reset")
-		case !s.network.reachable(evt.Source, evt.Target):
+		case !s.network.reachable(src, dst):
 			s.dropped(evt, "partitioned in flight")
 		default:
 			s.emit(Record{Kind: RecOutsideReceived, Peer: evt.SrcID, Data: evt.Data})
@@ -460,78 +377,48 @@ func (s *Sim) dispatch(evt Event) error {
 		return nil
 	}
 
-	n := s.machines[evt.Target]
+	p := s.procs[evt.Pid]
 
 	// reasons the event won't run, the first match gives the reason. 3.3.
 	switch {
-	case evt.Epoch != n.epoch || n.status == Crashed:
-		// Pushed for a process that is gone: the machine crashed, and maybe
-		// came back as a new incarnation.
+	case p == nil:
+		// The process died, and maybe its address came back as a new one.
 		s.dropped(evt, "process gone")
 		return nil
 
-	case evt.Kind == EvDeliver && evt.Conn != s.network.link(evt.Source, evt.Target).epoch:
+	case evt.Kind == EvDeliver && evt.Conn != s.network.link(src, dst).epoch:
 		// The connection was reset while this was on the wire.
 		s.dropped(evt, "connection reset")
 		return nil
 
-	case evt.Kind == EvDeliver && !s.network.reachable(evt.Source, evt.Target):
+	case evt.Kind == EvDeliver && !s.network.reachable(src, dst):
 		// Partition formed while this was on the wire.
 		s.dropped(evt, "partitioned in flight")
 		return nil
 
-	case evt.Kind == EvTimer && evt.Token != n.timers[evt.Name]:
+	case evt.Kind == EvTimer && evt.Token != p.timers[evt.Name]:
 		s.dropped(evt, "timer superseded")
 		return nil
 
-	case n.status == Paused:
-		n.deferred = append(n.deferred, evt)
+	case p.m.status == Paused:
+		p.m.deferred = append(p.m.deferred, evt)
 		s.emit(Record{Kind: RecDeferred, Proc: evt.DstID, Name: evt.Kind.name()})
 		return nil
 	}
 
-	s.effects.reset()
-	ctx := &ctx{
-		sim:  s,
-		self: evt.Target,
-		out:  &s.effects,
-		gen:  s.events,
-	}
-
-	var callback string
-	switch evt.Kind {
-	case EvStart:
-		callback = "start"
-	case EvDeliver:
-		callback = "message"
-	case EvTimer:
-		callback = "timer:" + evt.Name
-	}
-	s.emit(Record{Kind: RecHandled, Proc: n.ident, Peer: evt.SrcID, Name: callback, Data: evt.Data})
-
-	if err := s.guard(ErrProgramFault, evt, func() {
-		defer func() { ctx.done = true }()
-		switch evt.Kind {
-		case EvStart:
-			n.handler.OnStart(ctx)
-		case EvDeliver:
-			// a copy: the event's Data is in the records, and the program
-			// may keep or change what it is given
-			n.handler.OnMessage(ctx, evt.Source, bytes.Clone(evt.Data))
-		case EvTimer:
-			n.handler.OnTimer(ctx, evt.Name)
-		default:
-			panic(fmt.Sprintf("sim: unroutable event kind: %v", evt.Kind))
-		}
-	}); err != nil {
+	if err := s.turn(p, evt); err != nil {
 		return err
 	}
+	return s.stepErr
+}
 
-	s.drain(evt.Target)
-	if ctx.crash {
-		s.crash(evt.Target, ctx.crashDowntime, "in callback")
+// machineOf is the machine part of an address: n0 for n0/x#1. The outside is
+// its own endpoint.
+func machineOf(a sys.Addr) sys.Addr {
+	if i := strings.IndexByte(string(a), '/'); i >= 0 {
+		return a[:i]
 	}
-	return nil
+	return a
 }
 
 // dropped records an event that was popped but never ran, or a message that
@@ -565,19 +452,13 @@ func (s *Sim) endStep() {
 	s.reportStates()
 }
 
-// guard runs one call. A panic becomes a run error of the given kind, so it
-// gets a seed, a plan and a trace like any other failure.
-func (s *Sim) guard(kind error, evt Event, call func()) (err error) {
+// guard runs a call the harness or the kernel makes. A panic becomes a run
+// error of the given kind, so it gets a seed, a plan and a trace like any
+// other failure. who names what the call was about.
+func (s *Sim) guard(kind error, who string, call func()) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			if _, ok := r.(crashHere); ok {
-				return // CrashMachine: the callback stops here, the run goes on
-			}
-			who := string(evt.Target)
-			if n, ok := s.machines[evt.Target]; ok {
-				who = n.ident
-			}
-			err = fmt.Errorf("%w at t=%d #%d on %s: %v", kind, s.now, evt.Seq, who, r)
+			err = fmt.Errorf("%w at t=%d #%d on %s: %v", kind, s.now, s.current, who, r)
 		}
 	}()
 	call()
@@ -588,82 +469,80 @@ func (s *Sim) guard(kind error, evt Event, call func()) (err error) {
 //
 // Nothing in apply may emit further effects: the loop bounds are fixed at
 // entry, so an append here would be silently dropped.
-func (s *Sim) drain(node sys.Addr) {
+func (s *Sim) drain(p *proc) {
 	n := len(s.effects.buf)
 	for i := range s.effects.buf {
-		s.apply(node, &s.effects.buf[i])
+		s.apply(p, &s.effects.buf[i])
+		if s.stepErr != nil {
+			return
+		}
 	}
 	if len(s.effects.buf) != n {
 		panic("sim: effects appended during drain")
 	}
 }
 
-func (s *Sim) apply(node sys.Addr, ef *Effect) {
-	n := s.node(node)
+func (s *Sim) apply(p *proc, ef *Effect) {
+	m := p.m
 	switch ef.Kind {
 	case EfPut:
-		n.storage.Put(ef.Key, ef.Value)
-		s.emit(Record{Kind: RecWrite, Proc: n.ident, Name: dataMount + "/" + ef.Key})
+		m.storage.Put(ef.Key, ef.Value)
+		s.emit(Record{Kind: RecWrite, Proc: p.ident, Name: dataMount + "/" + ef.Key})
 	case EfSync:
-		n.storage.Sync()
-		s.emit(Record{Kind: RecSync, Proc: n.ident, Name: dataMount})
+		m.storage.Sync()
+		s.emit(Record{Kind: RecSync, Proc: p.ident, Name: dataMount})
 	case EfCancelTimer:
-		n.bumpTimer(ef.Name) // bumping the token invalidates the pending fire
-		s.emit(Record{Kind: RecTimerCancelled, Proc: n.ident, Name: ef.Name})
+		p.timers[ef.Name]++ // a new token makes the pending fire stale
+		s.emit(Record{Kind: RecTimerCancelled, Proc: p.ident, Name: ef.Name})
 	case EfSetTimer:
-		// Bump first, so an earlier fire for this name goes stale. That makes
-		// SetTimer reset rather than stack, which is what Raft wants from
-		// every AppendEntries.
-		token := n.bumpTimer(ef.Name)
+		// A new token first, so an earlier fire for this name goes stale.
+		// That makes SetTimer reset rather than stack, which is what Raft
+		// wants from every AppendEntries.
+		p.timers[ef.Name]++
 		at := s.now.Add(ef.After)
-		s.pushTimer(node, ef.Name, at, token)
-		s.emit(Record{Kind: RecTimerSet, Proc: n.ident, Name: ef.Name, Detail: "at=" + strconv.FormatInt(int64(at), 10)})
+		s.pushTimer(p, ef.Name, at, p.timers[ef.Name])
+		s.emit(Record{Kind: RecTimerSet, Proc: p.ident, Name: ef.Name, Detail: "at=" + strconv.FormatInt(int64(at), 10)})
 	case EfSend:
-		s.send(node, ef.To, ef.Data)
+		s.send(p.addr, p.ident, ef.To, ef.Data)
 	case EfDelete:
-		n.storage.Delete(ef.Key)
-		s.emit(Record{Kind: RecDelete, Proc: n.ident, Name: dataMount + "/" + ef.Key})
+		m.storage.Delete(ef.Key)
+		s.emit(Record{Kind: RecDelete, Proc: p.ident, Name: dataMount + "/" + ef.Key})
+	case EfSpawn:
+		s.spawn(p, ef)
+	case EfKill:
+		s.killEffect(p, ef.To)
 	default:
 		panic(fmt.Sprintf("sim: unknown effect kind %v", ef.Kind))
 	}
 }
 
-// identOf is the identity of whoever is at address a now: a machine's root,
-// or the outside.
-func (s *Sim) identOf(a sys.Addr) string {
-	if a == sys.Outside {
-		return string(sys.Outside)
-	}
-	return s.machines[a].ident
-}
-
 // send takes data that is already a copy (Ctx.Send or the Send input made it),
 // so it is shared by the deliveries and the records and nobody changes it.
-func (s *Sim) send(from, to sys.Addr, data []byte) {
-	src := s.identOf(from)
-
-	// Resolve the address now. A message to nobody is dropped, and the
-	// sender learns it only from a timeout.
+// from is the sender's address and src its identity, or the outside's.
+func (s *Sim) send(from sys.Addr, src string, to sys.Addr, data []byte) {
+	// Resolve the address now, to a live pid. A message to nobody is
+	// dropped, and the sender learns it only from a timeout.
 	dst := string(sys.Outside)
-	var epoch uint64
+	var pid uint64
 	if to != sys.Outside {
-		n, ok := s.machines[to]
-		if !ok || n.status == Crashed {
+		q := s.byAddr[to]
+		if q == nil {
 			s.emit(Record{Kind: RecSent, Proc: src, Peer: string(to), Data: data})
 			s.emit(Record{Kind: RecDropped, Peer: src, Name: "deliver", Detail: "no such address"})
 			return
 		}
-		dst, epoch = n.ident, n.epoch
+		dst, pid = q.ident, q.pid
 	}
 	s.emit(Record{Kind: RecSent, Proc: src, Peer: dst, Data: data})
 
-	cfg := s.network.config(from, to)
+	fm, tm := machineOf(from), machineOf(to)
+	cfg := s.network.config(fm, tm)
 	loss := s.streams.loss.Int64N(1_000_000) < int64(cfg.LossPPM)
 	dup := s.streams.dup.Int64N(1_000_000) < int64(cfg.DupPPM)
 
 	base := Event{At: s.now, Kind: EvDeliver, Source: from, Target: to, SrcID: src, DstID: dst}
 
-	if !s.network.reachable(from, to) {
+	if !s.network.reachable(fm, tm) {
 		s.dropped(base, "unreachable at send")
 		return
 	}
@@ -671,7 +550,7 @@ func (s *Sim) send(from, to sys.Addr, data []byte) {
 		s.dropped(base, "loss")
 		return
 	}
-	base.Data, base.Epoch = data, epoch
+	base.Data, base.Pid = data, pid
 	s.scheduleDeliver(base, cfg)
 	if dup {
 		s.scheduleDeliver(base, cfg)
@@ -680,7 +559,7 @@ func (s *Sim) send(from, to sys.Addr, data []byte) {
 }
 
 func (s *Sim) scheduleDeliver(e Event, cfg LinkConfig) {
-	l := s.network.link(e.Source, e.Target)
+	l := s.network.link(machineOf(e.Source), machineOf(e.Target))
 	at := s.now.Add(cfg.Delay.Sample(s.streams.delay))
 
 	// In FIFO the ordering is preserved. The cursor is kept up to date while
@@ -695,10 +574,14 @@ func (s *Sim) scheduleDeliver(e Event, cfg LinkConfig) {
 	s.push(e)
 }
 
-// View gives a read-only view of a machine's root process, for StateString
-// and the other optional interfaces of sys.
-func (s *Sim) View(id sys.Addr) sys.View {
-	return view{sim: s, self: id}
+// View gives a read-only view of a live process, for StateString and the
+// other optional interfaces of sys. nil if it is not live.
+func (s *Sim) View(a sys.Addr) sys.View {
+	p := s.byAddr[a]
+	if p == nil {
+		return nil
+	}
+	return view{sim: s, p: p}
 }
 
 // foldState mixes process state into the hash, catching two runs with an
@@ -708,65 +591,79 @@ func (s *Sim) foldState() {
 		return
 	}
 	b := s.hash.buf[:0]
-	for _, id := range s.order { // boot order, not map order
-		n := s.machines[id]
-		if n.handler == nil {
+	for _, p := range s.live() { // pid order, not map order
+		d, ok := p.prog.(sys.StateDigester)
+		if !ok {
+			continue
+		}
+		b = append(b, 0xFE)
+		b = appendString(b, p.ident)
+		mark := len(b)
+		b = binary.LittleEndian.AppendUint64(b, 0) // length, filled in below
+		b = d.AppendDigest(view{s, p}, b)
+		binary.LittleEndian.PutUint64(b[mark:], uint64(len(b)-mark-8))
+	}
+	for _, id := range s.order { // boot order
+		if s.machines[id].status == Crashed {
 			// Down. There is no volatile state to fold, and that absence is
 			// itself part of the run: fold a marker so a down machine and a
 			// live one with empty state hash differently.
 			b = append(b, 0xFD)
 			b = appendString(b, string(id))
-			continue
 		}
-		d, ok := n.handler.(sys.StateDigester)
-		if !ok {
-			continue
-		}
-		b = append(b, 0xFE)
-		b = appendString(b, n.ident)
-		mark := len(b)
-		b = binary.LittleEndian.AppendUint64(b, 0) // length, filled in below
-		b = d.AppendDigest(s.View(id), b)
-		binary.LittleEndian.PutUint64(b[mark:], uint64(len(b)-mark-8))
 	}
 	s.hash.write(b)
 	s.hash.buf = b
 }
 
+// live returns the live processes in pid order. It drops the dead from plist
+// as it goes, so plist stays about as long as the live set.
+func (s *Sim) live() []*proc {
+	kept := s.plist[:0]
+	for _, p := range s.plist {
+		if !p.dead {
+			kept = append(kept, p)
+		}
+	}
+	clear(s.plist[len(kept):])
+	s.plist = kept
+	return kept
+}
+
 // reportStates emits a state record for every live process whose state
-// string changed since the last one.
+// string changed since the last one it emitted. A new pid has no last
+// string.
 func (s *Sim) reportStates() {
 	if !s.cfg.StateRecs {
 		return
 	}
-	for _, id := range s.order {
-		n := s.machines[id]
-		r, ok := n.handler.(sys.StateReporter)
+	for _, p := range s.live() {
+		r, ok := p.prog.(sys.StateReporter)
 		if !ok {
-			continue // also nil: a down machine has no state
-		}
-		st := r.StateString(s.View(id))
-		if last, seen := s.lastState[n.ident]; seen && last == st {
 			continue
 		}
-		s.lastState[n.ident] = st
-		s.emit(Record{Kind: RecState, Proc: n.ident, Detail: st})
+		st := r.StateString(view{s, p})
+		if last, seen := s.lastState[p.pid]; seen && last == st {
+			continue
+		}
+		s.lastState[p.pid] = st
+		s.emit(Record{Kind: RecState, Proc: p.ident, Detail: st})
 	}
 }
 
-// States returns what every machine currently believes, for assertions and
-// for printing on failure. Machines whose program is no StateReporter are
-// left out.
+// States returns what every live process believes, and "down" for each down
+// machine, for assertions and for printing on failure. Processes whose
+// program is no StateReporter are left out.
 func (s *Sim) States() map[sys.Addr]string {
-	out := make(map[sys.Addr]string, len(s.order))
+	out := map[sys.Addr]string{}
 	for _, id := range s.order {
-		h := s.machines[id].handler
-		if h == nil {
+		if s.machines[id].status == Crashed {
 			out[id] = "down"
-			continue
 		}
-		if r, ok := h.(sys.StateReporter); ok {
-			out[id] = r.StateString(s.View(id))
+	}
+	for _, p := range s.live() {
+		if r, ok := p.prog.(sys.StateReporter); ok {
+			out[p.addr] = r.StateString(view{s, p})
 		}
 	}
 	return out
@@ -775,10 +672,8 @@ func (s *Sim) States() map[sys.Addr]string {
 func (s *Sim) StatesString() string {
 	var b strings.Builder
 	states := s.States()
-	for _, id := range s.order {
-		if st, ok := states[id]; ok {
-			fmt.Fprintf(&b, "  %s: %s\n", id, st)
-		}
+	for _, a := range slices.Sorted(maps.Keys(states)) {
+		fmt.Fprintf(&b, "  %s: %s\n", a, states[a])
 	}
 	return b.String()
 }

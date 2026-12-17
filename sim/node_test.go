@@ -2,7 +2,6 @@ package sim
 
 import (
 	"encoding/binary"
-	"errors"
 	"testing"
 
 	"github.com/alipourhabibi/detsim/sys"
@@ -393,12 +392,18 @@ func (selfSender) OnStart(ctx sys.Ctx) {
 func (selfSender) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 func (selfSender) OnTimer(sys.Ctx, string)             {}
 
-func TestSelfSendPanics(t *testing.T) {
-	s := newSim(testConfig(1), ids(0, 1),
-		func(sys.Addr) sys.Program { return selfSender{} })
-	start(s)
-	if err := s.RunUntil(1); !errors.Is(err, ErrProgramFault) {
-		t.Fatalf("got %v, want ErrProgramFault", err)
+// A process may send to itself, over its machine's loopback: no delay, and no
+// rule blocks it, not even Isolate.
+func TestSelfSendUsesLoopback(t *testing.T) {
+	cfg := delayedConfig(1, 40)
+	s := newSim(cfg, ids(0), func(sys.Addr) sys.Program { return selfSender{} })
+	s.Submit(0, Isolate{Machine: n(0)})
+	if err := s.RunUntil(10); err != nil {
+		t.Fatal(err)
+	}
+	got := recs(s).filter(isDelivery)
+	if len(got) != 1 || got[0].At > 1 {
+		t.Fatalf("self-sends delivered %+v, want one at once", got)
 	}
 }
 

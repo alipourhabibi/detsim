@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/alipourhabibi/detsim/sys"
 )
@@ -11,10 +12,10 @@ import (
 // ctx is one turn in the simulation, during which a program acts as one
 // process. It implements sys.Ctx.
 type ctx struct {
-	sim  *Sim
-	self sys.Addr
-	out  *Effects
-	gen  uint64 // sim.events at creation; it guards the program from use after callback
+	sim *Sim
+	p   *proc
+	out *Effects
+	gen uint64 // sim.events at creation; it guards the program from use after callback
 
 	// pending holds this turn's writes, so a read sees them. nil value = deleted.
 	pending map[string][]byte
@@ -23,6 +24,9 @@ type ctx struct {
 
 	crash         bool     // CrashMachine was called, crash the machine after the drain
 	crashDowntime Duration // how long it stays down, 0 for good
+
+	exit     bool // Exit was called, end the process after the drain
+	exitCode int
 }
 
 var _ sys.Ctx = (*ctx)(nil)
@@ -30,35 +34,43 @@ var _ sys.Ctx = (*ctx)(nil)
 // dataMount is the one mount every machine has until volumes are named.
 const dataMount = "data"
 
+// check panics on a Ctx used after its callback returned. The panic names
+// the owner, so it is the owner's fault whoever called.
 func (c *ctx) check() {
 	if c.done || c.gen != c.sim.events {
-		panic("sim: Ctx used outside the callback it was passed to")
+		panic(staleCtx{c.p.pid})
 	}
 }
+
+// staleCtx stops a callback that used a stale Ctx. pid is the Ctx's owner.
+type staleCtx struct{ pid uint64 }
+
+func (s staleCtx) String() string { return "Ctx used outside the callback it was passed to" }
 
 // --- reads: answered now ---
 
 func (c *ctx) Self() sys.Addr {
 	c.check()
-	return c.self
+	return c.p.addr // the address, not the identity.
 }
 
 // skew-aware; not sim.now directly
 func (c *ctx) Now() Time {
 	c.check()
-	return c.sim.nodeNow(c.self)
+	return c.p.m.clock.now(c.sim.now)
 }
 
 // Rand is this process's stream.
 func (c *ctx) Rand() sys.Rand {
 	c.check()
-	return c.sim.nodeRand(c.self)
+	return c.p.rand
 }
 
 func (c *ctx) Volume(mount string) sys.Volume {
 	c.check()
-	if mount != dataMount {
-		panic(fmt.Sprintf("sim: %s has no mount %q", c.self, mount))
+	if mount != dataMount || c.p.parent != nil {
+		// until volumes are named, only a root has one: its machine's
+		panic(fmt.Sprintf("sim: %s has no mount %q", c.p.addr, mount))
 	}
 	return ctxVolume{c}
 }
@@ -77,7 +89,7 @@ func (v ctxVolume) Get(key string) ([]byte, bool) {
 		}
 		return bytes.Clone(b), true
 	}
-	return c.sim.node(c.self).storage.Get(key)
+	return c.p.m.storage.Get(key)
 }
 
 // Keys lists the volume's keys, including this turn's writes. Sorted.
@@ -86,7 +98,7 @@ func (v ctxVolume) Keys() []string {
 	c.check()
 
 	set := map[string]struct{}{}
-	for _, k := range c.sim.node(c.self).storage.Keys() {
+	for _, k := range c.p.m.storage.Keys() {
 		set[k] = struct{}{}
 	}
 	for k, b := range c.pending {
@@ -114,12 +126,6 @@ func (v ctxVolume) Keys() []string {
 // Send copies data, so the caller may reuse its buffer at once.
 func (c *ctx) Send(to sys.Addr, data []byte) {
 	c.check()
-	if to == c.self {
-		panic(fmt.Sprintf("sim: %s sent to itself", to))
-	}
-	if _, ok := c.sim.machines[to]; !ok && to != sys.Outside {
-		panic(fmt.Sprintf("sim: %s sent to unknown address %s", c.self, to))
-	}
 	c.out.buf = append(c.out.buf, Effect{Kind: EfSend, To: to, Data: bytes.Clone(data)})
 }
 
@@ -150,7 +156,7 @@ func (v ctxVolume) Put(key string, value []byte) {
 		c.pending = map[string][]byte{}
 	}
 	c.pending[key] = b
-	c.out.buf = append(c.out.buf, Effect{Kind: EfPut, To: c.self, Key: key, Value: b})
+	c.out.buf = append(c.out.buf, Effect{Kind: EfPut, Key: key, Value: b})
 }
 
 func (v ctxVolume) Delete(key string) {
@@ -160,7 +166,7 @@ func (v ctxVolume) Delete(key string) {
 		c.pending = map[string][]byte{}
 	}
 	c.pending[key] = nil
-	c.out.buf = append(c.out.buf, Effect{Kind: EfDelete, To: c.self, Key: key})
+	c.out.buf = append(c.out.buf, Effect{Kind: EfDelete, Key: key})
 }
 
 func (v ctxVolume) Sync() {
@@ -191,11 +197,48 @@ func (c *ctx) CrashMachine(downtime Duration) {
 // crashHere stops the callback for CrashMachine. guard catches it, it is no error.
 type crashHere struct{}
 
+// Spawn starts a child on this machine when the turn ends. Its name is known
+// at once: it depends only on this process's own counters.
+func (c *ctx) Spawn(spec sys.SpawnSpec) sys.Addr {
+	c.check()
+	name := spec.Name
+	if name == "" {
+		name = spec.Image
+	}
+	if err := checkSegment(name); err != nil {
+		panic(fmt.Sprintf("sim: Spawn: %v", err))
+	}
+	c.p.spawns[name]++
+	child := sys.Addr(fmt.Sprintf("%s/%s#%d", c.p.addr, name, c.p.spawns[name]))
+	spec.Args = bytes.Clone(spec.Args)
+	spec.Mounts = mountsOf(spec.Mounts)
+	c.out.buf = append(c.out.buf, Effect{Kind: EfSpawn, To: child, Spec: spec})
+	return child
+}
+
+// Kill ends a descendant and its subtree when the turn ends. Anything else is
+// a program fault.
+func (c *ctx) Kill(child sys.Addr) {
+	c.check()
+	if !strings.HasPrefix(string(child), string(c.p.addr)+"/") {
+		panic(fmt.Sprintf("sim: %s killed %s, which is not its descendant", c.p.addr, child))
+	}
+	c.out.buf = append(c.out.buf, Effect{Kind: EfKill, To: child})
+}
+
+// Exit ends this process and its subtree. The callback stops here; the
+// effects before it are applied, then the exit.
+func (c *ctx) Exit(code int) {
+	c.check()
+	c.exit, c.exitCode = true, code
+	panic(exitHere{})
+}
+
+// exitHere stops the callback for Exit. It is no error.
+type exitHere struct{}
+
 // Not built yet. Each arrives in its own commit of the new design.
 
-func (c *ctx) Spawn(sys.SpawnSpec) sys.Addr      { panic("sim: Spawn not implemented") }
-func (c *ctx) Kill(sys.Addr)                     { panic("sim: Kill not implemented") }
-func (c *ctx) Exit(int)                          { panic("sim: Exit not implemented") }
 func (c *ctx) CreateVolume(string)               { panic("sim: CreateVolume not implemented") }
 func (c *ctx) DeleteVolume(string)               { panic("sim: DeleteVolume not implemented") }
 func (c *ctx) Note(event, object, detail string) { panic("sim: Note not implemented") }
@@ -204,18 +247,18 @@ func (c *ctx) Note(event, object, detail string) { panic("sim: Note not implemen
 // get. State is read after the turn's effects are applied, so there is
 // nothing pending.
 type view struct {
-	sim  *Sim
-	self sys.Addr
+	sim *Sim
+	p   *proc
 }
 
-func (v view) Self() sys.Addr { return v.self }
-func (v view) Now() Time      { return v.sim.nodeNow(v.self) }
+func (v view) Self() sys.Addr { return v.p.addr }
+func (v view) Now() Time      { return v.p.m.clock.now(v.sim.now) }
 
 func (v view) Volume(mount string) sys.VolumeReader {
-	if mount != dataMount {
-		panic(fmt.Sprintf("sim: %s has no mount %q", v.self, mount))
+	if mount != dataMount || v.p.parent != nil {
+		panic(fmt.Sprintf("sim: %s has no mount %q", v.p.addr, mount))
 	}
-	return storeReader{v.sim.node(v.self).storage}
+	return storeReader{v.p.m.storage}
 }
 
 // storeReader hides the write methods of a Store.

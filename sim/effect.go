@@ -15,6 +15,8 @@ const (
 	EfSetTimer
 	EfSend
 	EfDelete
+	EfSpawn
+	EfKill
 )
 
 func (k EffectKind) String() string {
@@ -31,6 +33,10 @@ func (k EffectKind) String() string {
 		return "send"
 	case EfDelete:
 		return "delete"
+	case EfSpawn:
+		return "spawn"
+	case EfKill:
+		return "kill"
 	}
 	return fmt.Sprintf("EfUnknown(%d)", uint8(k))
 }
@@ -56,8 +62,9 @@ func (e Effect) String() string {
 
 type Effect struct {
 	Kind  EffectKind
-	To    sys.Addr
-	Data  []byte // EfSend: the body, already copied
+	To    sys.Addr      // EfSend, EfKill; EfSpawn: the child's address
+	Spec  sys.SpawnSpec // EfSpawn
+	Data  []byte        // EfSend: the body, already copied
 	Name  string
 	After Duration
 	Key   string

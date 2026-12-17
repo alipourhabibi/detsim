@@ -116,7 +116,7 @@ func TestClockSkew(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, want := range []Duration{-700, 0, 300} {
-		if got := Duration(s.nodeNow(n(i)) - s.Now()); got != want {
+		if got := Duration(s.machines[n(i)].clock.now(s.Now()) - s.Now()); got != want {
 			t.Fatalf("n%d offset %d, want %d", i, got, want)
 		}
 	}

@@ -34,7 +34,7 @@ func (s *Sim) AddInvariant(i Invariant) {
 func (s *Sim) runInvariants() error {
 	for _, inv := range s.invariants {
 		var err error
-		if perr := s.guard(ErrHarnessPanic, Event{Seq: s.current}, func() { err = inv(s) }); perr != nil {
+		if perr := s.guard(ErrHarnessPanic, "an invariant", func() { err = inv(s) }); perr != nil {
 			return perr
 		}
 		if err != nil {

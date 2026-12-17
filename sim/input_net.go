@@ -142,5 +142,5 @@ func (m Send) apply(s *Sim) {
 		s.refuse("", "send", "to the outside")
 		return
 	}
-	s.send(sys.Outside, m.To, append([]byte(nil), m.Data...))
+	s.send(sys.Outside, string(sys.Outside), m.To, append([]byte(nil), m.Data...))
 }

@@ -2,17 +2,15 @@ package sim
 
 import (
 	"slices"
-
-	"github.com/alipourhabibi/detsim/sys"
 )
 
 // Buggify says whether to take the bad path at a marked place in the protocol.
 func (c *ctx) Buggify(name string) bool {
 	c.check()
-	return c.sim.buggify(c.self, name)
+	return c.sim.buggify(c.p.ident, name)
 }
 
-func (s *Sim) buggify(node sys.Addr, name string) bool {
+func (s *Sim) buggify(ident string, name string) bool {
 	// Count every visit, even when off. Without this you cannot tell a point
 	// that never fired from a point the code never reached. See BuggifyCounts.
 	s.buggifySeen[name]++
@@ -22,7 +20,7 @@ func (s *Sim) buggify(node sys.Addr, name string) bool {
 	}
 
 	s.buggifyFired[name]++
-	s.emit(Record{Kind: RecBuggify, Proc: s.node(node).ident, Name: name})
+	s.emit(Record{Kind: RecBuggify, Proc: ident, Name: name})
 	return true
 }
 

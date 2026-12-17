@@ -42,11 +42,7 @@ func (b Boot) apply(s *Sim) {
 	}
 	b.Args = append([]byte(nil), b.Args...)
 	b.Mounts, b.Labels = maps.Clone(b.Mounts), maps.Clone(b.Labels)
-	n := newNode(b, s.volume(string(b.Name)))
-	n.rand = &procStream{r: s.streams.proc(n.ident)}
-	s.machines[b.Name] = n
-	s.order = append(s.order, b.Name)
-	s.start(n)
+	s.startRoot(s.bootMachine(b))
 }
 
 // Crash is power loss: every process of the machine dies, its unsynced writes

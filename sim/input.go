@@ -117,6 +117,7 @@ var parsers = map[string]func(*fields) Input{
 		return Pause{Machine: f.addr("machine"), Duration: Duration(f.int("duration"))}
 	},
 	"resume": func(f *fields) Input { return Resume{Machine: f.addr("machine")} },
+	"kill":   func(f *fields) Input { return Kill{Addr: f.addr("addr")} },
 	"send": func(f *fields) Input {
 		return Send{To: f.addr("to"), Data: f.bytes("data")}
 	},

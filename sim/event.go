@@ -21,25 +21,27 @@ const (
 type EventKind uint8
 
 const (
-	EvDeliver EventKind = iota // a message arrives
-	EvTimer                    // a timer fires
-	EvRestart                  // a crashed machine comes back up, after its downtime
-	EvInput                    // an input changes the world
-	EvStart                    // a process gets OnStart
-	EvResume                   // a paused machine resumes, after its pause
+	EvDeliver   EventKind = iota // a message arrives
+	EvTimer                      // a timer fires
+	EvRestart                    // a crashed machine comes back up, after its downtime
+	EvInput                      // an input changes the world
+	EvStart                      // a process gets OnStart
+	EvResume                     // a paused machine resumes, after its pause
+	EvChildExit                  // a parent learns that a child died
 )
 
 type Event struct {
 	At     Time
 	Seq    uint64 // assigned by Sim at insertion; makes ordering total
 	Kind   EventKind
-	Target sys.Addr
+	Pid    uint64   // the target process; 0 for inputs and machine events
+	Target sys.Addr // the target's address, or the machine for machine events
 	Source sys.Addr // sender; empty for timers
 	DstID  string   // the target's identity when this was pushed, for records
 	SrcID  string   // EvDeliver only: the sender's identity when it sent
 	Parent uint64   // Seq of the event that caused this one; 0 if root
 
-	Epoch uint64 // destination's epoch at schedule time; stale => discard
+	Epoch uint64 // EvRestart only: the machine's down token when it crashed
 	Conn  uint64 // EvDeliver only: link epoch at send time; stale => discard
 	Token uint64 // EvTimer only: the timer's token at schedule time
 	Name  string // EvTimer only: timer name
@@ -49,8 +51,9 @@ type Event struct {
 	// lands exactly at resume time can't pass older ones on the same link.
 	Requeued bool
 
-	Data []byte // EvDeliver only: the message body, a copy made at send
-	In   Input  // EvInput only
+	Data []byte   // EvDeliver only: the message body, a copy made at send
+	In   Input    // EvInput only
+	Exit sys.Exit // EvChildExit only; Name is the child's address
 }
 
 // name is the event kind as records show it.
@@ -68,6 +71,8 @@ func (k EventKind) name() string {
 		return "start"
 	case EvResume:
 		return "resume"
+	case EvChildExit:
+		return "child-exit"
 	}
 	return k.String()
 }
@@ -86,6 +91,8 @@ func (k EventKind) String() string {
 		return "EventStart"
 	case EvResume:
 		return "EventResume"
+	case EvChildExit:
+		return "EventChildExit"
 	}
 	return fmt.Sprintf("EvUnknown(%d)", uint8(k))
 }

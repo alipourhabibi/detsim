@@ -26,17 +26,6 @@ const (
 	// next concern stream goes here
 )
 
-// procStream is a stable handle. reseed swaps the inner *rand.Rand, so a Rand
-// handed out before a restart keeps working and starts drawing from the new
-// sequence.
-type procStream struct {
-	r *rand.Rand
-}
-
-func (n *procStream) Int64N(x int64) int64 {
-	return n.r.Int64N(x)
-}
-
 type streams struct {
 	seed uint64
 

@@ -250,7 +250,7 @@ func TestCrashInsideCallback(t *testing.T) {
 		return peer
 	})
 	start(s)
-	s.send(n(1), n(0), msg(1))
+	s.send(n(1), "n1@1", n(0), msg(1))
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
 	}

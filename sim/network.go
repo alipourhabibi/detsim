@@ -101,6 +101,10 @@ type LinkConfig struct {
 // perfect. Zero delay invites tight loops.
 var defaultLink = LinkConfig{Delay: DelaySpec{Kind: DelayConstant, Base: Millisecond}}
 
+// loopback is a machine's link to itself: instant, perfect, and not matched
+// by selectors, so * * 40ms doesn't slow a machine's own traffic.
+var loopback = LinkConfig{}
+
 // overlay is what faults lay over a link's base. A nil field leaves the base
 // value.
 type overlay struct {
@@ -196,6 +200,9 @@ func (n *Network) link(from, to sys.Addr) *link {
 // fault overlay on top. Selectors are checked now, against the machines that
 // exist now, so a machine booted later gets the rules that match it.
 func (n *Network) config(from, to sys.Addr) LinkConfig {
+	if from == to {
+		return loopback
+	}
 	base := defaultLink
 	for _, b := range n.bases {
 		if n.matchSel(b.From, from) && n.matchSel(b.To, to) {
@@ -206,6 +213,9 @@ func (n *Network) config(from, to sys.Addr) LinkConfig {
 }
 
 func (n *Network) reachable(from, to sys.Addr) bool {
+	if from == to {
+		return true // loopback is never blocked.
+	}
 	ok := true
 	for _, r := range n.rules {
 		if r.matches(from, to) {

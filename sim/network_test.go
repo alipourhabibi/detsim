@@ -545,11 +545,11 @@ func TestFIFOAfterReorderingOff(t *testing.T) {
 	s := newSim(cfg, ids(0, 1), stable(made, func(sys.Addr) *oneShot { return &oneShot{} }))
 	start(s)
 
-	s.send(n(1), n(0), msg(1)) // lands at 100
+	s.send(n(1), "n1@1", n(0), msg(1)) // lands at 100
 	// FIFO again, and fast: the new base is applied as a Link input is
 	s.network.bases = append(s.network.bases,
 		Link{From: "*", To: "*", Config: LinkConfig{Delay: DelaySpec{Base: 5}}})
-	s.send(n(1), n(0), msg(2)) // would land at 5
+	s.send(n(1), "n1@1", n(0), msg(2)) // would land at 5
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
