@@ -30,7 +30,7 @@ func TestStoreIsUsableFromFirstBoot(t *testing.T) {
 		stable(made, func(sys.Addr) *bootRecorder { return &bootRecorder{} }))
 	start(s)
 
-	v, ok := s.Get(n(0), "k")
+	v, ok := s.Volume("n0").Get("k")
 	if !ok || string(v) != "v1" {
 		t.Fatalf("first boot did not persist: got %q ok=%v", v, ok)
 	}
@@ -82,7 +82,7 @@ func TestCrashLosesUnsyncedWrites(t *testing.T) {
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.Get(n(0), "dirty"); !ok {
+	if _, ok := s.Volume("n0").Get("dirty"); !ok {
 		t.Fatal("setup: unsynced write never landed")
 	}
 
@@ -91,10 +91,10 @@ func TestCrashLosesUnsyncedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, ok := s.Get(n(0), "synced"); !ok {
+	if _, ok := s.Volume("n0").Get("synced"); !ok {
 		t.Error("synced write did not survive the crash")
 	}
-	if v, ok := s.Get(n(0), "dirty"); ok {
+	if v, ok := s.Volume("n0").Get("dirty"); ok {
 		t.Errorf("unsynced write survived the crash: %q", v)
 	}
 }
@@ -113,7 +113,7 @@ func TestWipeDiskLosesEverything(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if keys := s.Keys(n(0)); len(keys) != 0 {
+	if keys := s.Volume("n0").Keys(); len(keys) != 0 {
 		t.Fatalf("disk not wiped, keys remain: %v", keys)
 	}
 }
@@ -489,7 +489,7 @@ func TestSyncDoesNotCoverLaterWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, ok := s.Get(n(0), "k")
+	got, ok := s.Volume("n0").Get("k")
 	if !ok {
 		t.Fatal("the synced write did not survive the crash")
 	}

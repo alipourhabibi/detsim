@@ -210,7 +210,7 @@ func TestCtxFromOtherNodeStartPanics(t *testing.T) {
 	if err := s.RunUntil(1); !errors.Is(err, ErrProgramFault) {
 		t.Fatalf("got %v, want ErrProgramFault", err)
 	}
-	if _, ok := s.Get(n(1), "stolen"); ok {
+	if _, ok := s.Volume("n1").Get("stolen"); ok {
 		t.Fatal("n0 Ctx wrote to n1 disk")
 	}
 }
@@ -261,11 +261,11 @@ func TestCrashInsideCallback(t *testing.T) {
 	if got := s.Status(n(0)); got != Crashed {
 		t.Fatalf("n0 is %v, want Crashed", got)
 	}
-	if _, ok := s.Get(n(0), "a"); !ok {
+	if _, ok := s.Volume("n0").Get("a"); !ok {
 		t.Fatal("synced write before the crash was lost")
 	}
 	for _, k := range []string{"b", "c"} {
-		if _, ok := s.Get(n(0), k); ok {
+		if _, ok := s.Volume("n0").Get(k); ok {
 			t.Fatalf("%q survived the crash", k)
 		}
 	}

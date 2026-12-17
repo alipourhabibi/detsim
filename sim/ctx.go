@@ -17,8 +17,9 @@ type ctx struct {
 	out *Effects
 	gen uint64 // sim.events at creation; it guards the program from use after callback
 
-	// pending holds this turn's writes, so a read sees them. nil value = deleted.
-	pending map[string][]byte
+	// pending holds this turn's writes by mount, so a read sees them. A nil
+	// value is a delete.
+	pending map[string]map[string][]byte
 
 	done bool // true after the callback that got this ctx returns
 
@@ -30,9 +31,6 @@ type ctx struct {
 }
 
 var _ sys.Ctx = (*ctx)(nil)
-
-// dataMount is the one mount every machine has until volumes are named.
-const dataMount = "data"
 
 // check panics on a Ctx used after its callback returned. The panic names
 // the owner, so it is the owner's fault whoever called.
@@ -66,30 +64,48 @@ func (c *ctx) Rand() sys.Rand {
 	return c.p.rand
 }
 
+// Volume gives the volume mounted at mount. A mount the process doesn't have
+// is a program fault.
 func (c *ctx) Volume(mount string) sys.Volume {
 	c.check()
-	if mount != dataMount || c.p.parent != nil {
-		// until volumes are named, only a root has one: its machine's
+	v, ok := c.p.mounts[mount]
+	if !ok {
 		panic(fmt.Sprintf("sim: %s has no mount %q", c.p.addr, mount))
 	}
-	return ctxVolume{c}
+	return ctxVolume{c, mount, v}
 }
 
-// ctxVolume is a process's view of its volume during one turn.
-type ctxVolume struct{ c *ctx }
+// ctxVolume is a process's view of one mount during one turn.
+type ctxVolume struct {
+	c     *ctx
+	mount string
+	v     *volume
+}
+
+func (v ctxVolume) pending() map[string][]byte {
+	if v.c.pending == nil {
+		v.c.pending = map[string]map[string][]byte{}
+	}
+	m := v.c.pending[v.mount]
+	if m == nil {
+		m = map[string][]byte{}
+		v.c.pending[v.mount] = m
+	}
+	return m
+}
 
 // Get reads the volume, including writes made earlier in this turn. Other
 // processes see those writes only after the turn ends.
 func (v ctxVolume) Get(key string) ([]byte, bool) {
 	c := v.c
 	c.check()
-	if b, ok := c.pending[key]; ok {
+	if b, ok := c.pending[v.mount][key]; ok {
 		if b == nil {
 			return nil, false // deleted in this turn
 		}
 		return bytes.Clone(b), true
 	}
-	return c.p.m.storage.Get(key)
+	return v.v.store.Get(key)
 }
 
 // Keys lists the volume's keys, including this turn's writes. Sorted.
@@ -98,10 +114,10 @@ func (v ctxVolume) Keys() []string {
 	c.check()
 
 	set := map[string]struct{}{}
-	for _, k := range c.p.m.storage.Keys() {
+	for _, k := range v.v.store.Keys() {
 		set[k] = struct{}{}
 	}
-	for k, b := range c.pending {
+	for k, b := range c.pending[v.mount] {
 		if b == nil {
 			delete(set, k) // deleted in this turn
 		} else {
@@ -152,26 +168,20 @@ func (v ctxVolume) Put(key string, value []byte) {
 	if b == nil {
 		b = []byte{} // nil means deleted in pending
 	}
-	if c.pending == nil {
-		c.pending = map[string][]byte{}
-	}
-	c.pending[key] = b
-	c.out.buf = append(c.out.buf, Effect{Kind: EfPut, Key: key, Value: b})
+	v.pending()[key] = b
+	c.out.buf = append(c.out.buf, Effect{Kind: EfPut, Name: v.mount, Key: key, Value: b})
 }
 
 func (v ctxVolume) Delete(key string) {
 	c := v.c
 	c.check()
-	if c.pending == nil {
-		c.pending = map[string][]byte{}
-	}
-	c.pending[key] = nil
-	c.out.buf = append(c.out.buf, Effect{Kind: EfDelete, Key: key})
+	v.pending()[key] = nil
+	c.out.buf = append(c.out.buf, Effect{Kind: EfDelete, Name: v.mount, Key: key})
 }
 
 func (v ctxVolume) Sync() {
 	v.c.check()
-	v.c.out.buf = append(v.c.out.buf, Effect{Kind: EfSync})
+	v.c.out.buf = append(v.c.out.buf, Effect{Kind: EfSync, Name: v.mount})
 }
 
 // CrashMachine crashes this machine right here, in the middle of the callback.
@@ -197,6 +207,26 @@ func (c *ctx) CrashMachine(downtime Duration) {
 // crashHere stops the callback for CrashMachine. guard catches it, it is no error.
 type crashHere struct{}
 
+// CreateVolume makes a volume when the turn ends, or does nothing if it
+// exists. A bad name is a program fault.
+func (c *ctx) CreateVolume(name string) {
+	c.check()
+	if err := checkSegment(name); err != nil {
+		panic(fmt.Sprintf("sim: CreateVolume: %v", err))
+	}
+	c.out.buf = append(c.out.buf, Effect{Kind: EfCreateVolume, Name: name})
+}
+
+// DeleteVolume deletes a volume when the turn ends. It is refused while the
+// volume is attached.
+func (c *ctx) DeleteVolume(name string) {
+	c.check()
+	if err := checkSegment(name); err != nil {
+		panic(fmt.Sprintf("sim: DeleteVolume: %v", err))
+	}
+	c.out.buf = append(c.out.buf, Effect{Kind: EfDeleteVolume, Name: name})
+}
+
 // Spawn starts a child on this machine when the turn ends. Its name is known
 // at once: it depends only on this process's own counters.
 func (c *ctx) Spawn(spec sys.SpawnSpec) sys.Addr {
@@ -207,6 +237,11 @@ func (c *ctx) Spawn(spec sys.SpawnSpec) sys.Addr {
 	}
 	if err := checkSegment(name); err != nil {
 		panic(fmt.Sprintf("sim: Spawn: %v", err))
+	}
+	for mount, vol := range spec.Mounts {
+		if checkSegment(mount) != nil || checkSegment(vol) != nil {
+			panic(fmt.Sprintf("sim: Spawn: bad mount %q:%q", mount, vol))
+		}
 	}
 	c.p.spawns[name]++
 	child := sys.Addr(fmt.Sprintf("%s/%s#%d", c.p.addr, name, c.p.spawns[name]))
@@ -239,8 +274,6 @@ type exitHere struct{}
 
 // Not built yet. Each arrives in its own commit of the new design.
 
-func (c *ctx) CreateVolume(string)               { panic("sim: CreateVolume not implemented") }
-func (c *ctx) DeleteVolume(string)               { panic("sim: DeleteVolume not implemented") }
 func (c *ctx) Note(event, object, detail string) { panic("sim: Note not implemented") }
 
 // view is the read-only sys.View that StateString, AppendDigest and Inspect
@@ -255,10 +288,11 @@ func (v view) Self() sys.Addr { return v.p.addr }
 func (v view) Now() Time      { return v.p.m.clock.now(v.sim.now) }
 
 func (v view) Volume(mount string) sys.VolumeReader {
-	if mount != dataMount || v.p.parent != nil {
+	vol, ok := v.p.mounts[mount]
+	if !ok {
 		panic(fmt.Sprintf("sim: %s has no mount %q", v.p.addr, mount))
 	}
-	return storeReader{v.p.m.storage}
+	return storeReader{vol.store}
 }
 
 // storeReader hides the write methods of a Store.

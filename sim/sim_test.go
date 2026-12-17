@@ -84,7 +84,7 @@ func TestBootRefusesBadNames(t *testing.T) {
 	for _, bad := range []sys.Addr{"", "N0", "a/b", "@outside", sys.Addr(strings.Repeat("a", 65))} {
 		s := newSim(testConfig(1), []sys.Addr{bad}, noop)
 		start(s)
-		if len(s.Machines()) != 0 || len(recs(s).filter(func(r Record) bool { return r.Kind == RecRefused })) != 1 {
+		if len(s.Machines()) != 0 || len(recs(s).filter(func(r Record) bool { return r.Kind == RecRefused && r.Name == "boot" })) != 1 {
 			t.Errorf("boot of %q was not refused", bad)
 		}
 	}
@@ -271,7 +271,7 @@ func TestInvariantsRunAfterStart(t *testing.T) {
 		if v := s.Volume("n0"); v == nil {
 			return nil // not booted yet
 		}
-		if _, ok := s.Get(n(0), "booted"); ok {
+		if _, ok := s.Volume("n0").Get("booted"); ok {
 			return errors.New("booted")
 		}
 		return nil

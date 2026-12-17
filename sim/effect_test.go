@@ -150,7 +150,7 @@ func TestPutClonesValue(t *testing.T) {
 		func(sys.Addr) sys.Program { return &bufferReuser{} })
 	start(s)
 
-	v, ok := s.Get(n(0), "k")
+	v, ok := s.Volume("n0").Get("k")
 	if !ok {
 		t.Fatal("nothing stored")
 	}

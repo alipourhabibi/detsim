@@ -103,7 +103,7 @@ type PlanConfig struct {
 	// bugs that two nodes down one after the other never will.
 	MaxDowntime sim.Duration
 	MaxPause    sim.Duration // longest a pause lasts
-	WipeChance  int64        // 1 in N crashes also wipes the disk; 0 means never
+	WipeChance  int64        // 1 in N crashes also wipes the disk; 0 means never. The disk is the volume named like the machine.
 
 	// MaxClockSkew sets how far a machine's clock can be from sim time. Each
 	// machine gets a fixed offset in [-MaxClockSkew, MaxClockSkew). 0 is none.

@@ -49,7 +49,8 @@ func newSim(cfg sim.Config, machines []sys.Addr, f func(sys.Addr) sys.Program) *
 func setup(machines []sys.Addr) []sim.Input {
 	out := []sim.Input{sim.Link{From: "*", To: "*"}}
 	for _, m := range machines {
-		out = append(out, sim.Boot{Name: m, Image: string(m)})
+		out = append(out, sim.VolumeCreate{Name: string(m)},
+			sim.Boot{Name: m, Image: string(m), Mounts: map[string]string{"data": string(m)}})
 	}
 	return out
 }

@@ -37,12 +37,17 @@ type proc struct {
 	timers   map[string]uint64 // name to current token.
 	spawns   map[string]int    // spawn count per name.
 	flows    map[uint64]*flow  // flows to other processes by pid; 0 is the outside
+	mounts   map[string]*volume
 	dead     bool
 }
 
-// newProc loads a program and gives it a pid and a start event. On a load
-// error it returns nil and the reason, and nothing is created.
-func (s *Sim) newProc(m *machine, parent *proc, addr sys.Addr, ident, image string, args []byte) (*proc, string) {
+// newProc checks the mounts, loads a program, gives it a pid, attaches the
+// mounts and pushes its start event. If a check or the load fails it returns
+// nil and the reason, and nothing is created.
+func (s *Sim) newProc(m *machine, parent *proc, addr sys.Addr, ident, image string, args []byte, mounts map[string]string) (*proc, string) {
+	if why := s.checkMounts(mounts); why != "" {
+		return nil, why
+	}
 	var (
 		prog sys.Program
 		err  error
@@ -80,6 +85,7 @@ func (s *Sim) newProc(m *machine, parent *proc, addr sys.Addr, ident, image stri
 	if parent != nil {
 		parent.children = append(parent.children, p)
 	}
+	s.attach(p, mounts)
 	s.procs[p.pid] = p
 	s.byAddr[addr] = p
 	s.plist = append(s.plist, p)
@@ -92,7 +98,7 @@ func (s *Sim) newProc(m *machine, parent *proc, addr sys.Addr, ident, image stri
 // spawn applies a Spawn effect of p.
 func (s *Sim) spawn(p *proc, ef *Effect) {
 	suffix := strings.TrimPrefix(string(ef.To), string(p.addr))
-	child, why := s.newProc(p.m, p, ef.To, p.ident+suffix, ef.Spec.Image, ef.Spec.Args)
+	child, why := s.newProc(p.m, p, ef.To, p.ident+suffix, ef.Spec.Image, ef.Spec.Args, ef.Spec.Mounts)
 	if child == nil {
 		if why == "" {
 			return // a fault or a harness bug: stepErr has it
@@ -124,6 +130,7 @@ func (s *Sim) kill(top *proc, why string, exit sys.Exit, tell bool) {
 		}
 		q.children = nil
 		q.dead = true
+		s.detach(q)
 		delete(s.procs, q.pid)
 		delete(s.byAddr, q.addr)
 		detail := fmt.Sprintf("code=%d", exit.Code)
@@ -160,9 +167,7 @@ func (s *Sim) end(top *proc, why string, exit sys.Exit, lose bool) {
 	m.root = nil
 	s.down(m, why)
 	if lose {
-		if lost := m.storage.Rollback(); lost > 0 {
-			s.emit(Record{Kind: RecRollback, Proc: m.ident, Name: string(m.name), Detail: fmt.Sprintf("%d keys lost", lost)})
-		}
+		s.rollback(m.name)
 	}
 }
 

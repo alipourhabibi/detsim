@@ -75,8 +75,8 @@ type Sim struct {
 	effects Effects
 
 	machines map[sys.Addr]*machine
-	order    []sys.Addr       // machines in boot order
-	volumes  map[string]Store // by name
+	order    []sys.Addr         // machines in boot order
+	volumes  map[string]*volume // by name
 
 	nextPid uint64
 	procs   map[uint64]*proc   // live processes by pid
@@ -106,7 +106,7 @@ func New(cfg Config) *Sim {
 		streams:  newStreams(cfg.Seed),
 		loader:   cfg.Loader,
 		machines: map[sys.Addr]*machine{},
-		volumes:  map[string]Store{},
+		volumes:  map[string]*volume{},
 		procs:    map[uint64]*proc{},
 		byAddr:   map[sys.Addr]*proc{},
 		outside:  map[uint64]*flow{},
@@ -126,16 +126,6 @@ func New(cfg Config) *Sim {
 		return nil
 	})
 	return s
-}
-
-// volume gives the volume called name, made empty if it does not exist yet.
-func (s *Sim) volume(name string) Store {
-	st, ok := s.volumes[name]
-	if !ok {
-		st = NewMemStore()
-		s.volumes[name] = st
-	}
-	return st
 }
 
 // machine finds a machine for an input, or refuses the input.
@@ -239,24 +229,12 @@ func (s *Sim) Program(a sys.Addr) sys.Program {
 	return nil
 }
 
-// Volume reads a volume directly. It includes writes that are not synced
-// yet, so a crash can still lose them. nil if there is no such volume.
 func (s *Sim) Volume(name string) sys.VolumeReader {
-	st, ok := s.volumes[name]
+	v, ok := s.volumes[name]
 	if !ok {
 		return nil
 	}
-	return storeReader{st}
-}
-
-// Get reads a machine's volume directly. It includes writes that are not
-// synced yet, so a crash can still lose them.
-func (s *Sim) Get(id sys.Addr, key string) ([]byte, bool) {
-	return s.node(id).storage.Get(key)
-}
-
-func (s *Sim) Keys(id sys.Addr) []string {
-	return s.node(id).storage.Keys()
+	return storeReader{v.store}
 }
 
 // Status reports whether a machine is healthy, crashed or paused. Up() only
@@ -488,11 +466,15 @@ func (s *Sim) apply(p *proc, ef *Effect) {
 	m := p.m
 	switch ef.Kind {
 	case EfPut:
-		m.storage.Put(ef.Key, ef.Value)
-		s.emit(Record{Kind: RecWrite, Proc: p.ident, Name: dataMount + "/" + ef.Key})
+		v := p.mounts[ef.Name]
+		v.store.Put(ef.Key, ef.Value)
+		v.cache = m.name // the page cache of the writer's machine.
+		s.emit(Record{Kind: RecWrite, Proc: p.ident, Name: v.name + "/" + ef.Key})
 	case EfSync:
-		m.storage.Sync()
-		s.emit(Record{Kind: RecSync, Proc: p.ident, Name: dataMount})
+		v := p.mounts[ef.Name]
+		v.store.Sync()
+		v.cache = ""
+		s.emit(Record{Kind: RecSync, Proc: p.ident, Name: v.name})
 	case EfCancelTimer:
 		p.timers[ef.Name]++ // a new token makes the pending fire stale
 		s.emit(Record{Kind: RecTimerCancelled, Proc: p.ident, Name: ef.Name})
@@ -507,8 +489,14 @@ func (s *Sim) apply(p *proc, ef *Effect) {
 	case EfSend:
 		s.send(p.addr, p.ident, ef.To, ef.Data)
 	case EfDelete:
-		m.storage.Delete(ef.Key)
-		s.emit(Record{Kind: RecDelete, Proc: p.ident, Name: dataMount + "/" + ef.Key})
+		v := p.mounts[ef.Name]
+		v.store.Delete(ef.Key)
+		v.cache = m.name
+		s.emit(Record{Kind: RecDelete, Proc: p.ident, Name: v.name + "/" + ef.Key})
+	case EfCreateVolume:
+		s.createVolume(ef.Name)
+	case EfDeleteVolume:
+		s.deleteVolume(p, ef.Name)
 	case EfSpawn:
 		s.spawn(p, ef)
 	case EfKill:

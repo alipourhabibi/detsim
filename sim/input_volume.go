@@ -10,7 +10,7 @@ func (v VolumeCreate) apply(s *Sim) {
 		s.refuse("", "volume-create", err.Error())
 		return
 	}
-	s.volume(v.Name)
+	s.createVolume(v.Name)
 }
 
 // VolumeWipe empties a volume, synced writes and all: the disk died. A
@@ -20,11 +20,12 @@ type VolumeWipe struct{ Name string }
 func (v VolumeWipe) String() string { return "volume-wipe name=" + v.Name }
 
 func (v VolumeWipe) apply(s *Sim) {
-	st, ok := s.volumes[v.Name]
+	vol, ok := s.volumes[v.Name]
 	if !ok {
 		s.refuse("", "volume-wipe", "no such volume")
 		return
 	}
-	st.Wipe()
+	vol.store.Wipe()
+	vol.cache = ""
 	s.emit(Record{Kind: RecWipe, Name: v.Name})
 }

@@ -76,7 +76,7 @@ func newSim(cfg tcfg, machines []sys.Addr, f NodeFactory, opts ...testOpt) *Sim 
 	}
 	s.Submit(0, Link{From: "*", To: "*", Config: net})
 	for _, m := range machines {
-		s.Submit(0, Boot{Name: m, Image: string(m)})
+		bootWithVolume(s, m, string(m))
 	}
 	return s
 }
@@ -222,4 +222,11 @@ func recs(s *Sim) *recorder {
 // isDelivery is the handled record of a message.
 func isDelivery(r Record) bool {
 	return r.Kind == RecHandled && r.Name == "message"
+}
+
+// bootWithVolume boots machine m running image, with a volume named like the
+// machine mounted as "data", as machines had before volumes were named.
+func bootWithVolume(s *Sim, m sys.Addr, image string) {
+	s.Submit(0, VolumeCreate{Name: string(m)})
+	s.Submit(0, Boot{Name: m, Image: image, Mounts: map[string]string{"data": string(m)}})
 }

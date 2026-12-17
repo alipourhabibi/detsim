@@ -81,7 +81,6 @@ type machine struct {
 	incarnation uint64 // 1 on first boot, +1 on every restart.
 	ident       string // name@incarnation, the prefix of its processes' identities
 	clock       nodeClock
-	storage     Store // its one volume until volumes are named
 	root        *proc // nil while down
 
 	// downToken goes up on every crash. A timed restart carries the token of
@@ -117,7 +116,6 @@ func (s *Sim) bootMachine(b Boot) *machine {
 		incarnation: 1,
 		ident:       identity(b.Name, 1),
 		clock:       nodeClock{offset: b.Skew},
-		storage:     s.volume(string(b.Name)),
 	}
 	s.machines[b.Name] = m
 	s.order = append(s.order, b.Name)
@@ -128,7 +126,7 @@ func (s *Sim) bootMachine(b Boot) *machine {
 // the image can't load, the machine stays down until a Restart.
 func (s *Sim) startRoot(m *machine) {
 	m.status = Healthy
-	root, why := s.newProc(m, nil, m.name, m.ident, m.boot.Image, m.boot.Args)
+	root, why := s.newProc(m, nil, m.name, m.ident, m.boot.Image, m.boot.Args, m.boot.Mounts)
 	if root == nil {
 		if why != "" {
 			s.refuse(m.ident, "start", why)
@@ -158,9 +156,7 @@ func (s *Sim) crash(name sys.Addr, downtime Duration, why string) {
 	}
 	s.emit(Record{Kind: RecMachineCrash, Proc: m.ident, Name: string(name), Detail: why})
 	s.down(m, "crash")
-	if lost := m.storage.Rollback(); lost > 0 {
-		s.emit(Record{Kind: RecRollback, Proc: m.ident, Name: string(name), Detail: fmt.Sprintf("%d keys lost", lost)})
-	}
+	s.rollback(name)
 	if downtime > 0 {
 		// carries the down token: a manual Restart in between makes this
 		// one stale.

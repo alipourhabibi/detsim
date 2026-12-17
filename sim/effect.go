@@ -17,6 +17,8 @@ const (
 	EfDelete
 	EfSpawn
 	EfKill
+	EfCreateVolume
+	EfDeleteVolume
 )
 
 func (k EffectKind) String() string {
@@ -37,6 +39,10 @@ func (k EffectKind) String() string {
 		return "spawn"
 	case EfKill:
 		return "kill"
+	case EfCreateVolume:
+		return "createVolume"
+	case EfDeleteVolume:
+		return "deleteVolume"
 	}
 	return fmt.Sprintf("EfUnknown(%d)", uint8(k))
 }

@@ -53,7 +53,7 @@ func treeSim(cfg tcfg, progs Programs, machines ...sys.Addr) *Sim {
 	}
 	s.Submit(0, Link{From: "*", To: "*", Config: net})
 	for _, m := range machines {
-		s.Submit(0, Boot{Name: m, Image: string(m)})
+		bootWithVolume(s, m, string(m))
 	}
 	return s
 }
@@ -371,7 +371,7 @@ func TestKillInputOnRoot(t *testing.T) {
 	if s.Status("n0") != Crashed {
 		t.Fatalf("n0 is %v, want down", s.Status("n0"))
 	}
-	if v, ok := s.Get("n0", "k"); !ok || string(v) != "v" {
+	if v, ok := s.Volume("n0").Get("k"); !ok || string(v) != "v" {
 		t.Fatal("the unsynced write was lost")
 	}
 }

@@ -10,9 +10,6 @@ import (
 // Boot creates a machine. Its root process runs Image, loaded with Args, and
 // gets OnStart at the current time. Labels and skew are fixed for the
 // machine's life, and every restart runs the same image again.
-//
-// Mounts are kept, but until named volumes arrive a machine has one volume,
-// named after it and mounted as "data".
 type Boot struct {
 	Name   sys.Addr
 	Image  string
@@ -39,6 +36,12 @@ func (b Boot) apply(s *Sim) {
 	if err := checkLabels(b.Labels); err != nil {
 		s.refuse("", "boot", err.Error())
 		return
+	}
+	for mount, vol := range b.Mounts {
+		if checkSegment(mount) != nil || checkSegment(vol) != nil {
+			s.refuse("", "boot", fmt.Sprintf("bad mount %s:%s", mount, vol))
+			return
+		}
 	}
 	b.Args = append([]byte(nil), b.Args...)
 	b.Mounts, b.Labels = maps.Clone(b.Mounts), maps.Clone(b.Labels)

@@ -250,7 +250,7 @@ func (c *Cluster) Holders() []sys.Addr {
 
 // ServerOwner reads the durable owner record straight from the server's disk.
 func (c *Cluster) ServerOwner() int {
-	v, ok := c.Sim.Get(c.Server, "lock.owner")
+	v, ok := c.Sim.Volume(string(c.Server)).Get("lock.owner")
 	if !ok {
 		return lockserver.NoHolder
 	}
@@ -320,11 +320,18 @@ func Build(cfg sim.Config, clientCount int, retryMs, holdMs int64) *Cluster {
 	return c
 }
 
-// Setup boots the server and clientCount clients, at time 0.
+// Setup boots the server and clientCount clients, at time 0. Each machine has
+// a volume named like it, mounted as "data".
 func Setup(clientCount int) []sim.Input {
-	out := []sim.Input{sim.Boot{Name: Addr(0), Image: ImageServer}}
+	var out []sim.Input
+	boot := func(id int, image string, args []byte) {
+		name := string(Addr(id))
+		out = append(out, sim.VolumeCreate{Name: name},
+			sim.Boot{Name: Addr(id), Image: image, Args: args, Mounts: map[string]string{"data": name}})
+	}
+	boot(0, ImageServer, nil)
 	for i := 1; i <= clientCount; i++ {
-		out = append(out, sim.Boot{Name: Addr(i), Image: ImageClient, Args: []byte(strconv.Itoa(i))})
+		boot(i, ImageClient, []byte(strconv.Itoa(i)))
 	}
 	return out
 }
