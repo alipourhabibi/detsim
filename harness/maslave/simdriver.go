@@ -2,11 +2,28 @@ package maslave
 
 import (
 	"encoding/binary"
-	"io"
+	"strconv"
+	"strings"
 
 	"github.com/alipourhabibi/detsim/protocol/maslave"
 	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
 )
+
+// Addr is the machine of protocol node id. The protocol counts nodes, the
+// kernel names them.
+func Addr(id int) sys.Addr {
+	return sys.Addr("n" + strconv.Itoa(id))
+}
+
+// id reads back what Addr wrote.
+func id(a sys.Addr) int {
+	n, err := strconv.Atoi(strings.TrimPrefix(string(a), "n"))
+	if err != nil {
+		panic("maslave: " + string(a) + " is no maslave node")
+	}
+	return n
+}
 
 // tickPeriod is in milliseconds, the protocol's unit.
 const (
@@ -15,39 +32,39 @@ const (
 
 type Driver struct {
 	node *maslave.Node
-	turn *sim.Turn
+	turn *sys.Turn
 }
 
-func (d *Driver) StateDigest(_ *sim.Ctx, w io.Writer) {
-	var buf [33]byte
-	buf[0] = 'm'
-	binary.LittleEndian.PutUint64(buf[1:], d.node.Round)
-	binary.LittleEndian.PutUint64(buf[9:], d.node.PingsSent)
-	binary.LittleEndian.PutUint64(buf[17:], d.node.PingsReceived)
-	binary.LittleEndian.PutUint64(buf[25:], d.node.PongsReceived)
-	w.Write(buf[:])
+func (d *Driver) AppendDigest(_ sys.View, b []byte) []byte {
+	b = append(b, 'm')
+	b = binary.LittleEndian.AppendUint64(b, d.node.Round)
+	b = binary.LittleEndian.AppendUint64(b, d.node.PingsSent)
+	b = binary.LittleEndian.AppendUint64(b, d.node.PingsReceived)
+	return binary.LittleEndian.AppendUint64(b, d.node.PongsReceived)
 }
 
-func (d *Driver) OnRestart(ctx *sim.Ctx) {
+func (d *Driver) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (d *Driver) OnStart(ctx sys.Ctx) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 	d.node.Start()
 }
 
-func (d *Driver) OnTimer(ctx *sim.Ctx, name string) {
+func (d *Driver) OnTimer(ctx sys.Ctx, name string) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 	d.node.OnTick(name)
 }
 
-func (d *Driver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
+func (d *Driver) OnMessage(ctx sys.Ctx, from sys.Addr, data []byte) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 	msg, err := maslave.Decode(data)
 	if err != nil {
 		panic(err)
 	}
-	d.node.OnMessage(from, msg)
+	d.node.OnMessage(id(from), msg)
 }
 
 func (d *Driver) Node() *maslave.Node {
@@ -55,15 +72,15 @@ func (d *Driver) Node() *maslave.Node {
 }
 
 type transport struct {
-	turn *sim.Turn
+	turn *sys.Turn
 }
 
 func (t transport) Send(to int, msg any) {
-	t.turn.Ctx().Send(to, maslave.Encode(msg))
+	t.turn.Ctx().Send(Addr(to), maslave.Encode(msg))
 }
 
 type clock struct {
-	turn *sim.Turn
+	turn *sys.Turn
 }
 
 // Now is in milliseconds, the protocol's unit.
@@ -76,28 +93,32 @@ func (c clock) SetTimer(name string, after int64) {
 // Node returns the protocol state of node id. Call it again after a restart,
 // the old one is gone.
 func Node(s *sim.Sim, id int) *maslave.Node {
-	return s.Handler(id).(*Driver).node
+	return s.Program(Addr(id)).(*Driver).node
 }
 
 // NewMasterSlavePinger builds the sim but does not start it, so the caller
 // can add invariants or use StartWith first.
 func NewMasterSlavePinger(config sim.Config, masterNode int, slaveNodes []int) *sim.Sim {
 	newNode := func(peers []int, role maslave.Role) sim.NodeFactory {
-		return func(id int) sim.Handler {
-			tn := &sim.Turn{}
+		return func(a sys.Addr) sys.Program {
+			tn := &sys.Turn{}
 			return &Driver{
 				turn: tn,
-				node: maslave.New(id, peers, role, tickPeriod, transport{tn}, clock{tn}),
+				node: maslave.New(id(a), peers, role, tickPeriod, transport{tn}, clock{tn}),
 			}
 		}
 	}
 
+	machines := []sys.Addr{Addr(masterNode)}
+	for _, s := range slaveNodes {
+		machines = append(machines, Addr(s))
+	}
 	return sim.New(
 		config,
-		append([]int{masterNode}, slaveNodes...),
+		machines,
 		newNode(nil, maslave.Slave),
 		sim.WithFactory(
-			masterNode, newNode(slaveNodes, maslave.Master),
+			Addr(masterNode), newNode(slaveNodes, maslave.Master),
 		),
 	)
 }

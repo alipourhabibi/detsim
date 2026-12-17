@@ -8,6 +8,8 @@ import (
 	"hash/fnv"
 	"slices"
 	"strings"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 var (
@@ -24,7 +26,7 @@ type Config struct {
 	TraceKeep  int // 0 none, KeepAll everything, N last N
 
 	NetworkConfig NetworkConfig
-	NewStore      func(id int) Store
+	NewStore      func(id sys.Addr) Store
 
 	// MaxClockSkew sets how far a node clock can be from sim time. Each node
 	// gets a fixed offset in [-MaxClockSkew, MaxClockSkew). 0 means no skew.
@@ -36,13 +38,13 @@ func (c Config) String() string {
 		c.MaxEvents, c.TraceLevel, c.TraceKeep, c.MaxClockSkew, c.NetworkConfig)
 }
 
-func (s *Sim) requireDigester(id int) {
+func (s *Sim) requireDigester(id sys.Addr) {
 	if s.cfg.TraceLevel < TraceHashEventsAndState {
 		return
 	}
 	h := s.node(id).handler
 	if _, ok := h.(StateDigester); !ok {
-		panic(fmt.Sprintf("sim: node %d handler %T does not implement "+
+		panic(fmt.Sprintf("sim: node %s program %T does not implement "+
 			"StateDigester, required at TraceLevel %v", id, h, s.cfg.TraceLevel))
 	}
 }
@@ -63,9 +65,9 @@ type Sim struct {
 	network *Network
 	effects Effects
 
-	nodes map[int]*node
-	index map[int]nodeIdx // node id -> dense index, for per-node streams
-	order []int           // id in order
+	nodes map[sys.Addr]*node
+	index map[sys.Addr]nodeIdx // machine -> dense index, for the link matrix
+	order []sys.Addr           // machines in boot order
 
 	invariants []Invariant
 
@@ -81,17 +83,20 @@ type Sim struct {
 type Option func(*Sim)
 
 // overrides the default factory for one node.
-func WithFactory(id int, f NodeFactory) Option {
+func WithFactory(id sys.Addr, f NodeFactory) Option {
 	return func(s *Sim) {
 		if f == nil {
-			panic(fmt.Sprintf("sim: WithFactory(%d): nil factory", id))
+			panic(fmt.Sprintf("sim: WithFactory(%s): nil factory", id))
 		}
 		s.node(id).factory = f
 	}
 }
 
 // Create a simulator with default network and nodes config
-func New(cfg Config, nodes []int, factory NodeFactory, opts ...Option) *Sim {
+// New makes a simulator with one machine per name in nodes, in that order.
+// Each machine runs one program, its root process, with the machine's name as
+// its address.
+func New(cfg Config, nodes []sys.Addr, factory NodeFactory, opts ...Option) *Sim {
 
 	if len(nodes) == 0 {
 		panic("sim: no nodes")
@@ -106,35 +111,30 @@ func New(cfg Config, nodes []int, factory NodeFactory, opts ...Option) *Sim {
 	}
 
 	order := slices.Clone(nodes)
-	slices.Sort(order)
 
 	newStore := cfg.NewStore
 	if newStore == nil {
-		newStore = func(int) Store {
+		newStore = func(sys.Addr) Store {
 			return NewMemStore()
 		}
 	}
 
-	index := make(map[int]nodeIdx, len(order))
-	nodeMap := make(map[int]*node, len(order))
+	index := make(map[sys.Addr]nodeIdx, len(order))
+	nodeMap := make(map[sys.Addr]*node, len(order))
 
 	for i, id := range order {
 
-		if id < 0 {
-			panic(fmt.Sprintf("sim: node id %d is negative; -1 is reserved as the no-node sentinel", id))
-		}
-
-		if i > maxNodeIndex {
-			panic(fmt.Sprintf("sim: %d nodes exceeds the limit of %d", len(order), maxNodeIndex+1))
+		if err := checkSegment(string(id)); err != nil {
+			panic(fmt.Sprintf("sim: machine name: %v", err))
 		}
 
 		if _, dup := index[id]; dup {
-			panic(fmt.Sprintf("sim: duplicate node id %d", id))
+			panic(fmt.Sprintf("sim: duplicate machine %s", id))
 		}
 
 		st := newStore(id)
 		if st == nil {
-			panic(fmt.Sprintf("sim: NewStore returned nil for node %d", id))
+			panic(fmt.Sprintf("sim: NewStore returned nil for machine %s", id))
 		}
 
 		index[id] = nodeIdx(i)
@@ -143,7 +143,7 @@ func New(cfg Config, nodes []int, factory NodeFactory, opts ...Option) *Sim {
 
 	s := &Sim{
 		cfg:     cfg,
-		streams: newStreams(cfg.Seed, len(order)),
+		streams: newStreams(cfg.Seed),
 		trace:   NewTrace(cfg.TraceLevel, cfg.TraceKeep),
 		network: newNetwork(cfg.NetworkConfig, order, index),
 		nodes:   nodeMap,
@@ -156,6 +156,11 @@ func New(cfg Config, nodes []int, factory NodeFactory, opts ...Option) *Sim {
 		buggifyOn:    map[string]bool{},
 		buggifySeen:  map[string]int{},
 		buggifyFired: map[string]int{},
+	}
+
+	for _, id := range order {
+		n := nodeMap[id]
+		n.rand = &procStream{r: s.streams.proc(n.identity())}
 	}
 
 	if cfg.MaxClockSkew > 0 {
@@ -172,7 +177,7 @@ func New(cfg Config, nodes []int, factory NodeFactory, opts ...Option) *Sim {
 
 	for _, id := range s.order {
 		if s.node(id).factory == nil {
-			panic(fmt.Sprintf("sim: node %d has no factory: pass one to New or use WithFactory", id))
+			panic(fmt.Sprintf("sim: machine %s has no factory: pass one to New or use WithFactory", id))
 		}
 	}
 
@@ -180,8 +185,8 @@ func New(cfg Config, nodes []int, factory NodeFactory, opts ...Option) *Sim {
 
 }
 
-// Start builds every handler in sorted id order, then calls OnRestart on each
-// so nodes can arm their initial timers.
+// Start builds every program in boot order, then calls OnStart on each so
+// they can arm their initial timers.
 //
 // First boot and restart are the same situation: durable state exists, volatile
 // state doesn't. One callback covers both, which keeps the restart path from
@@ -205,18 +210,18 @@ func (s *Sim) Start() {
 	for _, id := range s.order {
 		n := s.node(id)
 		s.effects.reset()
-		ctx := &Ctx{sim: s, self: id, out: &s.effects, gen: s.events}
+		ctx := &ctx{sim: s, self: id, out: &s.effects, gen: s.events}
 		boot := Event{Kind: EvRestart, Target: id}
 		s.bootErr = s.guard(ErrHandlerPanic, boot, func() {
 			defer func() { ctx.done = true }()
-			n.handler.OnRestart(ctx)
+			n.handler.OnStart(ctx)
 		})
 		if s.bootErr != nil {
 			return
 		}
 		s.drain(id)
 		if ctx.crash {
-			s.crashNode(id, false, ctx.crashDowntime, "in OnRestart")
+			s.crashNode(id, false, ctx.crashDowntime, "in OnStart")
 		}
 	}
 
@@ -228,21 +233,21 @@ func (s *Sim) Start() {
 }
 
 // StartWith applies the plan, then starts. Buggify must be on before the first
-// OnRestart, so this is the order to use.
+// OnStart, so this is the order to use.
 func (s *Sim) StartWith(p *Plan) {
 	p.Apply(s)
 	s.Start()
 }
 
 func (s *Sim) ScheduleFault(at Time, f Fault) uint64 {
-	return s.push(Event{At: at, Kind: EvFault, Source: -1, Target: -1, Fault: f})
+	return s.push(Event{At: at, Kind: EvFault, Fault: f})
 }
 
 func (s *Sim) InjectFault(f Fault) uint64 {
 	return s.ScheduleFault(s.now, f)
 }
 
-func (s *Sim) pushDeliver(from, to int, at Time, data []byte) uint64 {
+func (s *Sim) pushDeliver(from, to sys.Addr, at Time, data []byte) uint64 {
 	return s.push(Event{
 		At: at, Kind: EvDeliver, Source: from, Target: to,
 		Epoch: s.node(to).epoch,
@@ -251,16 +256,16 @@ func (s *Sim) pushDeliver(from, to int, at Time, data []byte) uint64 {
 	})
 }
 
-func (s *Sim) pushTimer(node int, name string, at Time, token uint64) uint64 {
+func (s *Sim) pushTimer(node sys.Addr, name string, at Time, token uint64) uint64 {
 	return s.push(Event{
-		At: at, Kind: EvTimer, Source: -1, Target: node,
+		At: at, Kind: EvTimer, Target: node,
 		Epoch: s.node(node).epoch, Token: token, Name: name,
 	})
 }
 
-func (s *Sim) pushRestart(node int, at Time) uint64 {
+func (s *Sim) pushRestart(node sys.Addr, at Time) uint64 {
 	return s.push(Event{
-		At: at, Kind: EvRestart, Source: -1, Target: node,
+		At: at, Kind: EvRestart, Target: node,
 		Epoch: s.node(node).epoch,
 	})
 }
@@ -359,7 +364,7 @@ func (s *Sim) Trace() *Trace {
 	return s.trace
 }
 
-func (s *Sim) Nodes() []int {
+func (s *Sim) Nodes() []sys.Addr {
 	return slices.Clone(s.order) // s.order is shared with the network
 }
 
@@ -367,7 +372,7 @@ func (s *Sim) History() *History {
 	return s.history
 }
 
-func (s *Sim) Up(id int) bool {
+func (s *Sim) Up(id sys.Addr) bool {
 	return s.node(id).status == Healthy
 }
 
@@ -377,54 +382,47 @@ func (s *Sim) Workload() Rand {
 	return s.streams.workload
 }
 
-// Handler returns a node's handler for assertions. nil while the node is
-// crashed. Read only: calling into it outside a callback has no Ctx.
+// Program returns the program of a machine's root, for assertions. nil while
+// the machine is down. Read only: calling into it outside a callback has no
+// Ctx.
 //
-// Every invariant has to decide what a nil handler means for it. "At most one
+// Every invariant has to decide what a nil program means for it. "At most one
 // leader" skips crashed nodes, since a dead node has no opinion. "A majority is
 // reachable" counts them, since their absence is the point. There is no default
 // that is right for both.
-func (s *Sim) Handler(id int) Handler {
+func (s *Sim) Program(id sys.Addr) sys.Program {
 	return s.node(id).handler
 }
 
 // Get reads a node's store directly, bypassing the handler. It includes
 // writes that are not synced yet, so a crash can still lose them.
-func (s *Sim) Get(id int, key string) ([]byte, bool) {
+func (s *Sim) Get(id sys.Addr, key string) ([]byte, bool) {
 	return s.node(id).storage.Get(key)
 }
 
-func (s *Sim) Keys(id int) []string {
+func (s *Sim) Keys(id sys.Addr) []string {
 	return s.node(id).storage.Keys()
 }
 
 // Status reports whether a node is healthy, crashed or paused. Up() only
 // distinguishes healthy from everything else.
-func (s *Sim) Status(id int) Status {
+func (s *Sim) Status(id sys.Addr) Status {
 	return s.node(id).status
 }
 
-func (s *Sim) node(id int) *node {
+func (s *Sim) node(id sys.Addr) *node {
 	n, ok := s.nodes[id]
 	if !ok {
-		panic(fmt.Sprintf("sim: node %d does not exist in sim", id))
+		panic(fmt.Sprintf("sim: machine %s does not exist in sim", id))
 	}
 	return n
 }
 
-func (s *Sim) idx(id int) nodeIdx {
-	i, ok := s.index[id]
-	if !ok {
-		panic(fmt.Sprintf("sim: unknown node %d", id))
-	}
-	return nodeIdx(i)
+func (s *Sim) nodeRand(id sys.Addr) Rand {
+	return s.node(id).rand
 }
 
-func (s *Sim) nodeRand(id int) Rand {
-	return s.streams.at(s.idx(id))
-}
-
-func (s *Sim) nodeNow(id int) Time {
+func (s *Sim) nodeNow(id sys.Addr) Time {
 	return s.node(id).clock.now(s.now)
 }
 
@@ -545,7 +543,7 @@ func (s *Sim) run() (bool, error) {
 
 	s.effects.reset()
 
-	ctx := &Ctx{
+	ctx := &ctx{
 		sim:  s,
 		self: evt.Target,
 		out:  &s.effects,
@@ -553,8 +551,7 @@ func (s *Sim) run() (bool, error) {
 	}
 
 	if evt.Kind == EvRestart {
-		i := s.idx(evt.Target)
-		s.streams.reseedNode(i, n.epoch)
+		n.rand.r = s.streams.proc(n.identity()) // reboot raised the incarnation
 		if err := s.guard(ErrHandlerPanic, evt, n.build); err != nil {
 			return true, err
 		}
@@ -566,7 +563,7 @@ func (s *Sim) run() (bool, error) {
 		defer func() { ctx.done = true }()
 		switch evt.Kind {
 		case EvRestart:
-			n.handler.OnRestart(ctx)
+			n.handler.OnStart(ctx)
 		case EvDeliver:
 			// a copy: the event's Data is in the trace, and the handler may
 			// keep or change what it is given
@@ -600,7 +597,7 @@ func (s *Sim) guard(kind error, evt Event, call func()) (err error) {
 			if _, ok := r.(crashHere); ok {
 				return // Ctx.Crash: the callback stops here, the run goes on
 			}
-			err = fmt.Errorf("%w at t=%d #%d on n%d: %v",
+			err = fmt.Errorf("%w at t=%d #%d on %s: %v",
 				kind, s.now, evt.Seq, evt.Target, r)
 		}
 	}()
@@ -612,7 +609,7 @@ func (s *Sim) guard(kind error, evt Event, call func()) (err error) {
 //
 // Nothing in apply may emit further effects: the loop bounds are fixed at
 // entry, so an append here would be silently dropped.
-func (s *Sim) drain(node int) {
+func (s *Sim) drain(node sys.Addr) {
 	n := len(s.effects.buf)
 	for i := range s.effects.buf {
 		s.apply(node, &s.effects.buf[i])
@@ -622,7 +619,7 @@ func (s *Sim) drain(node int) {
 	}
 }
 
-func (s *Sim) apply(node int, ef *Effect) {
+func (s *Sim) apply(node sys.Addr, ef *Effect) {
 	n := s.node(node)
 	switch ef.Kind {
 	case EfPut:
@@ -653,7 +650,7 @@ func (s *Sim) apply(node int, ef *Effect) {
 
 // send takes data that is already a copy (Ctx.Send made it), so it is shared
 // by the deliveries and the trace and nobody changes it.
-func (s *Sim) send(from, to int, data []byte) {
+func (s *Sim) send(from, to sys.Addr, data []byte) {
 	if from == to {
 		panic("sim: can not send to itself")
 	}
@@ -684,7 +681,7 @@ func (s *Sim) send(from, to int, data []byte) {
 
 }
 
-func (s *Sim) scheduleDeliver(from, to int, data []byte) {
+func (s *Sim) scheduleDeliver(from, to sys.Addr, data []byte) {
 	link := s.network.link(from, to)
 	at := s.now.Add(link.delay.Sample(s.streams.delay))
 
@@ -699,16 +696,10 @@ func (s *Sim) scheduleDeliver(from, to int, data []byte) {
 	s.pushDeliver(from, to, at, data) // stamps dest epoch
 }
 
-// readCtx builds a read-only Ctx for id. State is read after the turn's
-// effects are applied, so there is nothing pending.
-func (s *Sim) ReadCtx(id int) *Ctx {
-	return &Ctx{
-		sim:      s,
-		self:     id,
-		out:      &s.effects,
-		gen:      s.events,
-		readonly: true,
-	}
+// View gives a read-only view of a machine's root process, for StateString
+// and the other optional interfaces of sys.
+func (s *Sim) View(id sys.Addr) sys.View {
+	return view{sim: s, self: id}
 }
 
 // foldState mixes node state into the hash, catching two runs with an
@@ -726,7 +717,7 @@ func (s *Sim) foldState() {
 			s.trace.FoldDown(id)
 			continue
 		}
-		s.trace.FoldState(id, s.ReadCtx(id), h.(StateDigester))
+		s.trace.FoldState(s.node(id).identity(), s.View(id), h.(StateDigester))
 	}
 }
 
@@ -744,7 +735,7 @@ func (s *Sim) reportStates() {
 			continue
 		}
 		if r, ok := h.(StateReporter); ok {
-			st := r.StateString(s.ReadCtx(id))
+			st := r.StateString(s.View(id))
 			s.trace.ReportState(s.now, s.current, id, st)
 			global.Write([]byte(st + "\x00"))
 		}
@@ -766,8 +757,8 @@ func (s *Sim) GlobalStates() []uint64 {
 
 // States returns what every node currently believes, for assertions and for
 // printing on failure. Nodes that do not implement StateReporter are omitted.
-func (s *Sim) States() map[int]string {
-	out := make(map[int]string, len(s.order))
+func (s *Sim) States() map[sys.Addr]string {
+	out := make(map[sys.Addr]string, len(s.order))
 	for _, id := range s.order {
 		h := s.node(id).handler
 		if h == nil {
@@ -775,7 +766,7 @@ func (s *Sim) States() map[int]string {
 			continue
 		}
 		if r, ok := h.(StateReporter); ok {
-			out[id] = r.StateString(s.ReadCtx(id))
+			out[id] = r.StateString(s.View(id))
 		}
 	}
 	return out
@@ -786,7 +777,7 @@ func (s *Sim) StatesString() string {
 	states := s.States()
 	for _, id := range s.order {
 		if st, ok := states[id]; ok {
-			fmt.Fprintf(&b, "  n%d: %s\n", id, st)
+			fmt.Fprintf(&b, "  %s: %s\n", id, st)
 		}
 	}
 	return b.String()

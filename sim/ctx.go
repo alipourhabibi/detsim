@@ -4,83 +4,93 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
-// Ctx is one turn in the simulation, during which the harness acts as one node.
-type Ctx struct {
+// ctx is one turn in the simulation, during which a program acts as one
+// process. It implements sys.Ctx.
+type ctx struct {
 	sim  *Sim
-	self int
+	self sys.Addr
 	out  *Effects
-	gen  uint64 // sim.events at creation; it guards the harness from use after callback
+	gen  uint64 // sim.events at creation; it guards the program from use after callback
 
 	// pending holds this turn's writes, so a read sees them. nil value = deleted.
 	pending map[string][]byte
 
-	readonly bool
-	done     bool // true after the callback that got this Ctx returns
+	done bool // true after the callback that got this ctx returns
 
-	crash         bool     // Crash was called, crash the node after the drain
+	crash         bool     // CrashMachine was called, crash the machine after the drain
 	crashDowntime Duration // how long it stays down, 0 for good
 }
 
-func (c *Ctx) check() {
+var _ sys.Ctx = (*ctx)(nil)
+
+// dataMount is the one mount every machine has until volumes are named.
+const dataMount = "data"
+
+func (c *ctx) check() {
 	if c.done || c.gen != c.sim.events {
 		panic("sim: Ctx used outside the callback it was passed to")
 	}
 }
 
-// checkWrite guards the effect methods.
-func (c *Ctx) checkWrite() {
-	c.check()
-	if c.readonly {
-		panic("sim: this Ctx is read-only (state digest or report)")
-	}
-}
-
 // --- reads: answered now ---
 
-func (c *Ctx) Self() int {
+func (c *ctx) Self() sys.Addr {
 	c.check()
 	return c.self
 }
 
 // skew-aware; not sim.now directly
-func (c *Ctx) Now() Time {
+func (c *ctx) Now() Time {
 	c.check()
 	return c.sim.nodeNow(c.self)
 }
 
-// this node's stream
-// panics on a read-only Ctx: StateString and StateDigest only run when
-// tracing is on, so a draw there would make the trace level change the run.
-func (c *Ctx) Rand() Rand {
-	c.checkWrite()
+// Rand is this process's stream.
+func (c *ctx) Rand() sys.Rand {
+	c.check()
 	return c.sim.nodeRand(c.self)
 }
 
-// Get reads this node's storage, including writes made earlier in this turn.
-// Other nodes see those writes only after the turn ends.
-func (c *Ctx) Get(key string) ([]byte, bool) {
+func (c *ctx) Volume(mount string) sys.Volume {
 	c.check()
-	if v, ok := c.pending[key]; ok {
-		if v == nil {
+	if mount != dataMount {
+		panic(fmt.Sprintf("sim: %s has no mount %q", c.self, mount))
+	}
+	return ctxVolume{c}
+}
+
+// ctxVolume is a process's view of its volume during one turn.
+type ctxVolume struct{ c *ctx }
+
+// Get reads the volume, including writes made earlier in this turn. Other
+// processes see those writes only after the turn ends.
+func (v ctxVolume) Get(key string) ([]byte, bool) {
+	c := v.c
+	c.check()
+	if b, ok := c.pending[key]; ok {
+		if b == nil {
 			return nil, false // deleted in this turn
 		}
-		return append([]byte(nil), v...), true
+		return bytes.Clone(b), true
 	}
 	return c.sim.node(c.self).storage.Get(key)
 }
 
-// Keys lists this node's keys, including this turn's writes. Sorted.
-func (c *Ctx) Keys() []string {
+// Keys lists the volume's keys, including this turn's writes. Sorted.
+func (v ctxVolume) Keys() []string {
+	c := v.c
 	c.check()
 
 	set := map[string]struct{}{}
 	for _, k := range c.sim.node(c.self).storage.Keys() {
 		set[k] = struct{}{}
 	}
-	for k, v := range c.pending {
-		if v == nil {
+	for k, b := range c.pending {
+		if b == nil {
 			delete(set, k) // deleted in this turn
 		} else {
 			set[k] = struct{}{}
@@ -97,24 +107,24 @@ func (c *Ctx) Keys() []string {
 
 // --- effects: sends and timers happen when the turn ends ---
 //
-// Writes go to this node's storage view right away, so a later Get in the same
-// turn sees them. Other nodes see nothing until the callback returns.
+// Writes go to this turn's view of the volume right away, so a later Get in the
+// same turn sees them. Other processes see nothing until the callback returns.
 // Sync decides what survives a crash.
 
 // Send copies data, so the caller may reuse its buffer at once.
-func (c *Ctx) Send(to int, data []byte) {
-	c.checkWrite()
+func (c *ctx) Send(to sys.Addr, data []byte) {
+	c.check()
 	if to == c.self {
-		panic(fmt.Sprintf("sim: node %d sent to itself", to))
+		panic(fmt.Sprintf("sim: %s sent to itself", to))
 	}
 	if _, ok := c.sim.index[to]; !ok {
-		panic(fmt.Sprintf("sim: node %d sent to unknown node %d", c.self, to))
+		panic(fmt.Sprintf("sim: %s sent to unknown address %s", c.self, to))
 	}
 	c.out.buf = append(c.out.buf, Effect{Kind: EfSend, To: to, Data: bytes.Clone(data)})
 }
 
-func (c *Ctx) SetTimer(name string, after Duration) {
-	c.checkWrite()
+func (c *ctx) SetTimer(name string, after Duration) {
+	c.check()
 	if after < 0 {
 		// check it here, inside the callback, so guard turns it into an error.
 		// push would panic later, outside guard, and kill the process.
@@ -123,64 +133,93 @@ func (c *Ctx) SetTimer(name string, after Duration) {
 	c.out.buf = append(c.out.buf, Effect{Kind: EfSetTimer, Name: name, After: after})
 }
 
-func (c *Ctx) CancelTimer(name string) {
-	c.checkWrite()
+func (c *ctx) CancelTimer(name string) {
+	c.check()
 	c.out.buf = append(c.out.buf, Effect{Kind: EfCancelTimer, Name: name})
 }
 
-func (c *Ctx) Put(key string, value []byte) {
-	c.checkWrite()
-	// copy: the harness may reuse its buffer
-	v := append([]byte(nil), value...)
+func (v ctxVolume) Put(key string, value []byte) {
+	c := v.c
+	c.check()
+	// copy: the program may reuse its buffer
+	b := bytes.Clone(value)
+	if b == nil {
+		b = []byte{} // nil means deleted in pending
+	}
 	if c.pending == nil {
 		c.pending = map[string][]byte{}
 	}
-	c.pending[key] = v
-	c.out.buf = append(c.out.buf, Effect{
-		Kind:  EfPut,
-		To:    c.self,
-		Key:   key,
-		Value: v,
-	})
+	c.pending[key] = b
+	c.out.buf = append(c.out.buf, Effect{Kind: EfPut, To: c.self, Key: key, Value: b})
 }
 
-func (c *Ctx) Delete(key string) {
-	c.checkWrite()
+func (v ctxVolume) Delete(key string) {
+	c := v.c
+	c.check()
 	if c.pending == nil {
 		c.pending = map[string][]byte{}
 	}
 	c.pending[key] = nil
-	c.out.buf = append(c.out.buf, Effect{
-		Kind: EfDelete,
-		To:   c.self,
-		Key:  key,
-	})
+	c.out.buf = append(c.out.buf, Effect{Kind: EfDelete, To: c.self, Key: key})
 }
 
-func (c *Ctx) Sync() {
-	c.checkWrite()
-	c.out.buf = append(c.out.buf, Effect{Kind: EfSync})
+func (v ctxVolume) Sync() {
+	v.c.check()
+	v.c.out.buf = append(v.c.out.buf, Effect{Kind: EfSync})
 }
 
-// Crash crashes this node right here, in the middle of the callback.
+// CrashMachine crashes this machine right here, in the middle of the callback.
 //
 // What the callback did before it still happens: writes reach the disk,
 // sends go on the wire, and a Sync before it makes writes durable. Then the
-// node crashes: unsynced writes are lost, its timers are gone and the rest of
-// the callback never runs. It comes back after downtime, 0 means it stays
+// machine crashes: unsynced writes are lost, its timers are gone and the rest
+// of the callback never runs. It comes back after downtime, 0 means it stays
 // down.
 //
 // A crash fault only lands between callbacks, so it can never split one in
 // two. Put this behind a Buggify point where a crash hurts, like between two
 // writes that must go together, or after a reply and before its write.
-func (c *Ctx) Crash(downtime Duration) {
-	c.checkWrite()
+func (c *ctx) CrashMachine(downtime Duration) {
+	c.check()
 	if downtime < 0 {
-		panic(fmt.Sprintf("sim: Crash with negative downtime %d", downtime))
+		panic(fmt.Sprintf("sim: CrashMachine with negative downtime %d", downtime))
 	}
 	c.crash, c.crashDowntime = true, downtime
 	panic(crashHere{})
 }
 
-// crashHere stops the callback for Crash. guard catches it, it is no error.
+// crashHere stops the callback for CrashMachine. guard catches it, it is no error.
 type crashHere struct{}
+
+// Not built yet. Each arrives in its own commit of the new design.
+
+func (c *ctx) Spawn(sys.SpawnSpec) sys.Addr      { panic("sim: Spawn not implemented") }
+func (c *ctx) Kill(sys.Addr)                     { panic("sim: Kill not implemented") }
+func (c *ctx) Exit(int)                          { panic("sim: Exit not implemented") }
+func (c *ctx) CreateVolume(string)               { panic("sim: CreateVolume not implemented") }
+func (c *ctx) DeleteVolume(string)               { panic("sim: DeleteVolume not implemented") }
+func (c *ctx) Note(event, object, detail string) { panic("sim: Note not implemented") }
+
+// view is the read-only sys.View that StateString, AppendDigest and Inspect
+// get. State is read after the turn's effects are applied, so there is
+// nothing pending.
+type view struct {
+	sim  *Sim
+	self sys.Addr
+}
+
+func (v view) Self() sys.Addr { return v.self }
+func (v view) Now() Time      { return v.sim.nodeNow(v.self) }
+
+func (v view) Volume(mount string) sys.VolumeReader {
+	if mount != dataMount {
+		panic(fmt.Sprintf("sim: %s has no mount %q", v.self, mount))
+	}
+	return storeReader{v.sim.node(v.self).storage}
+}
+
+// storeReader hides the write methods of a Store.
+type storeReader struct{ st Store }
+
+func (r storeReader) Get(key string) ([]byte, bool) { return r.st.Get(key) }
+func (r storeReader) Keys() []string                { return r.st.Keys() }

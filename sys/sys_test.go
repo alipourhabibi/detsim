@@ -1,10 +1,15 @@
-package sim
+package sys_test
 
-import "testing"
+import (
+	"testing"
 
-// Turn is the harness-side version of the same guard.
+	"github.com/alipourhabibi/detsim/sys"
+	"github.com/alipourhabibi/detsim/sys/systest"
+)
+
+// Turn is the program-side version of the kernel's stale Ctx guard.
 func TestTurnPanicsOutsideCallback(t *testing.T) {
-	var turn Turn
+	var turn sys.Turn
 
 	defer func() {
 		if recover() == nil {
@@ -15,8 +20,8 @@ func TestTurnPanicsOutsideCallback(t *testing.T) {
 }
 
 func TestTurnReturnsCtxInsideCallback(t *testing.T) {
-	var turn Turn
-	ctx := &Ctx{}
+	var turn sys.Turn
+	ctx := systest.New("n0")
 
 	turn.Enter(ctx)
 	if got := turn.Ctx(); got != ctx {

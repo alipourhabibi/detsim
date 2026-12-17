@@ -1,6 +1,8 @@
 package sim
 
 import (
+	"github.com/alipourhabibi/detsim/sys"
+
 	"cmp"
 	"fmt"
 	"slices"
@@ -222,7 +224,7 @@ func pick(r Rand, table []weightedKind, total int) faultKind {
 // r must be a fresh stream derived from streamFault. Nothing here reads the
 // live Sim: the generator maintains its own list of which nodes are down,
 // because we do not want it to depend on a running sim
-func GeneratePlan(cfg PlanConfig, nodes []int, seed uint64, r Rand) *Plan {
+func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
 	cfg.setDefaults()
 	cfg.validate()
 	if len(nodes) == 0 {
@@ -239,10 +241,10 @@ func GeneratePlan(cfg PlanConfig, nodes []int, seed uint64, r Rand) *Plan {
 	}
 
 	// list of nodes and when they come back
-	downUntil := map[int]Time{}
+	downUntil := map[sys.Addr]Time{}
 	// isolated nodes stay cut off until a heal-all, and count toward MaxDown
-	isolated := map[int]bool{}
-	out := func() map[int]bool {
+	isolated := map[sys.Addr]bool{}
+	out := func() map[sys.Addr]bool {
 		m := downMap(downUntil)
 		for id := range isolated {
 			m[id] = true
@@ -328,8 +330,8 @@ func GeneratePlan(cfg PlanConfig, nodes []int, seed uint64, r Rand) *Plan {
 }
 
 // return the down nodes with a map of node: true
-func downMap(downUntil map[int]Time) map[int]bool {
-	out := make(map[int]bool, len(downUntil))
+func downMap(downUntil map[sys.Addr]Time) map[sys.Addr]bool {
+	out := make(map[sys.Addr]bool, len(downUntil))
 	for id := range downUntil {
 		out[id] = true
 	}
@@ -340,23 +342,23 @@ func downMap(downUntil map[int]Time) map[int]bool {
 //
 // Returns false when every node is excluded; the caller skips that fault rather
 // than forcing one, so the draw count stays independent of cluster state.
-func pickNode(r Rand, nodes []int, exclude map[int]bool) (int, bool) {
-	avail := make([]int, 0, len(nodes))
+func pickNode(r Rand, nodes []sys.Addr, exclude map[sys.Addr]bool) (sys.Addr, bool) {
+	avail := make([]sys.Addr, 0, len(nodes))
 	for _, id := range nodes {
 		if !exclude[id] {
 			avail = append(avail, id)
 		}
 	}
 	if len(avail) == 0 {
-		return 0, false
+		return "", false
 	}
 	return avail[r.Int64N(int64(len(avail)))], true
 }
 
 // pickPair chooses a distinct ordered pair for directed link faults.
-func pickPair(r Rand, nodes []int) (int, int, bool) {
+func pickPair(r Rand, nodes []sys.Addr) (sys.Addr, sys.Addr, bool) {
 	if len(nodes) < 2 {
-		return 0, 0, false
+		return "", "", false
 	}
 	i := int(r.Int64N(int64(len(nodes))))
 	j := int(r.Int64N(int64(len(nodes) - 1)))
@@ -370,7 +372,7 @@ func pickPair(r Rand, nodes []int) (int, int, bool) {
 //
 // Group sizes are drawn first, then membership by shuffle. Both groups are
 // sorted so two equivalent splits compare equal.
-func splitNodes(r Rand, nodes []int) ([]int, []int, bool) {
+func splitNodes(r Rand, nodes []sys.Addr) ([]sys.Addr, []sys.Addr, bool) {
 	n := len(nodes)
 	if n < 2 {
 		return nil, nil, false
@@ -387,7 +389,7 @@ func splitNodes(r Rand, nodes []int) ([]int, []int, bool) {
 }
 
 // shuffled returns a Fisher-Yates shuffle of in, leaving in untouched.
-func shuffled(r Rand, in []int) []int {
+func shuffled(r Rand, in []sys.Addr) []sys.Addr {
 	out := slices.Clone(in)
 	for i := len(out) - 1; i > 0; i-- {
 		j := int(r.Int64N(int64(i + 1)))

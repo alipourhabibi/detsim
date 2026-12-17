@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strconv"
 	"strings"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 // Fault is a simulated event: such as a partition, a crash,
@@ -37,8 +38,9 @@ func (h *hasher) i64(v int64) {
 	h.u64(uint64(v))
 }
 
-func (h *hasher) node(id int) {
-	h.i64(int64(id))
+func (h *hasher) node(id sys.Addr) {
+	h.u64(uint64(len(id))) // length-prefixed, like every string in the hash
+	h.w.Write([]byte(id))
 }
 
 func (h *hasher) dur(d Duration) {
@@ -57,7 +59,7 @@ func (h *hasher) bool(v bool) {
 	h.w.Write([]byte{b})
 }
 
-func (h *hasher) nodes(ids []int) {
+func (h *hasher) nodes(ids []sys.Addr) {
 	h.u64(uint64(len(ids))) // length-prefixed: {1,2}|{3} must differ from {1}|{2,3}
 	for _, id := range ids {
 		h.node(id)
@@ -68,36 +70,36 @@ func (h *hasher) nodes(ids []int) {
 // plan as text, so the plan does not depend on the code that drew it.
 func ParseFault(s string) (Fault, error) {
 	var (
-		a, b int
+		a, b sys.Addr
 		n    int64
 		wipe bool
 		pct  float64
 		f    Fault
 	)
 	switch {
-	case scan(s, "node %d crashed; wipe disk: %t; downtime: %d", &a, &wipe, &n):
+	case scan(s, "node %s crashed; wipe disk: %t; downtime: %d", &a, &wipe, &n):
 		f = NewCrashFault(a, wipe, Duration(n))
-	case scan(s, "node %d paused; duration: %d", &a, &n):
+	case scan(s, "node %s paused; duration: %d", &a, &n):
 		f = NewPauseFault(a, Duration(n))
-	case scan(s, "node %d restarted", &a):
+	case scan(s, "node %s restarted", &a):
 		f = NewRestartFault(a)
-	case scan(s, "node %d resumed with token %d", &a, &n):
+	case scan(s, "node %s resumed with token %d", &a, &n):
 		f = resumeFault{Node: a, Token: uint64(n)}
 	case strings.HasPrefix(s, "partition "):
 		f = parsePartition(strings.TrimPrefix(s, "partition "))
-	case scan(s, "isolate %d", &a):
+	case scan(s, "isolate %s", &a):
 		f = NewIsolateFault(a)
 	case s == "heal all":
 		f = NewHealFault(0)
 	case scan(s, "heal rule=%d", &n):
 		f = NewHealFault(RuleID(n))
-	case scan(s, "drop %d->%d %f%%", &a, &b, &pct):
+	case scan(s, "drop %s -> %s %f%%", &a, &b, &pct):
 		f = NewDropLinkFault(a, b, uint32(math.Round(pct*10000)))
-	case scan(s, "duplicate %d->%d %f%%", &a, &b, &pct):
+	case scan(s, "duplicate %s -> %s %f%%", &a, &b, &pct):
 		f = NewDuplicateLinkFault(a, b, uint32(math.Round(pct*10000)))
-	case scan(s, "reset connection %d->%d", &a, &b):
+	case scan(s, "reset connection %s -> %s", &a, &b):
 		f = NewResetConnectionFault(a, b)
-	case scan(s, "block(%d->%d)", &a, &b):
+	case scan(s, "block %s -> %s", &a, &b):
 		f = blockLinkFault{From: a, To: b}
 	case s == "quiesce":
 		f = quiesceFault{}
@@ -116,7 +118,7 @@ func scan(s, format string, args ...any) bool {
 	return err == nil
 }
 
-// parsePartition reads "[0 1]|[2 3]". nil if it is not that.
+// parsePartition reads "[n0 n1]|[n2 n3]". nil if it is not that.
 func parsePartition(s string) Fault {
 	left, right, ok := strings.Cut(s, "|")
 	if !ok {
@@ -130,7 +132,7 @@ func parsePartition(s string) Fault {
 	return NewPartitionFault(a, b)
 }
 
-func parseNodes(s string) ([]int, bool) {
+func parseNodes(s string) ([]sys.Addr, bool) {
 	s, ok := strings.CutPrefix(s, "[")
 	if !ok {
 		return nil, false
@@ -139,13 +141,12 @@ func parseNodes(s string) ([]int, bool) {
 	if !ok {
 		return nil, false
 	}
-	var out []int
+	var out []sys.Addr
 	for _, field := range strings.Fields(s) {
-		id, err := strconv.Atoi(field)
-		if err != nil {
+		if checkSegment(field) != nil {
 			return nil, false
 		}
-		out = append(out, id)
+		out = append(out, sys.Addr(field))
 	}
 	return out, true
 }

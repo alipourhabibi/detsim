@@ -25,6 +25,6 @@ func TestCrashedClientIsNotAHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := c.Holders(); len(got) != 0 {
-		t.Fatalf("holders %v after n%d crashed", got, h[0])
+		t.Fatalf("holders %v after %s crashed", got, h[0])
 	}
 }

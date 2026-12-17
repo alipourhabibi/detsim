@@ -3,6 +3,8 @@ package sim
 import (
 	"fmt"
 	"io"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 var (
@@ -13,25 +15,25 @@ var (
 )
 
 type crashFault struct {
-	Node     int
+	Node     sys.Addr
 	WipeDisk bool
 	Downtime Duration
 }
 type pauseFault struct {
-	Node     int
+	Node     sys.Addr
 	Duration Duration
 }
 
 type restartFault struct {
-	Node int
+	Node sys.Addr
 }
 
 type resumeFault struct {
-	Node  int
+	Node  sys.Addr
 	Token uint64
 }
 
-func NewCrashFault(nodeId int, wipeDisk bool, downtime Duration) Fault {
+func NewCrashFault(nodeId sys.Addr, wipeDisk bool, downtime Duration) Fault {
 	return crashFault{
 		Node:     nodeId,
 		WipeDisk: wipeDisk,
@@ -57,7 +59,7 @@ func (f crashFault) Apply(s *Sim) {
 }
 
 // crashNode is a crash fault and Ctx.Crash both. why goes in the trace.
-func (s *Sim) crashNode(id int, wipe bool, downtime Duration, why string) {
+func (s *Sim) crashNode(id sys.Addr, wipe bool, downtime Duration, why string) {
 	res := s.node(id).crash(wipe)
 	if !res.Crashed {
 		s.trace.Note(EnNote, s.now, id, "crash ignored: already down", s.current)
@@ -78,10 +80,10 @@ func (s *Sim) crashNode(id int, wipe bool, downtime Duration, why string) {
 }
 
 func (c crashFault) String() string {
-	return fmt.Sprintf("node %d crashed; wipe disk: %t; downtime: %d", c.Node, c.WipeDisk, c.Downtime)
+	return fmt.Sprintf("node %s crashed; wipe disk: %t; downtime: %d", c.Node, c.WipeDisk, c.Downtime)
 }
 
-func NewPauseFault(nodeId int, duration Duration) Fault {
+func NewPauseFault(nodeId sys.Addr, duration Duration) Fault {
 	return pauseFault{
 		Node:     nodeId,
 		Duration: duration,
@@ -113,10 +115,10 @@ func (c pauseFault) Apply(s *Sim) {
 }
 
 func (c pauseFault) String() string {
-	return fmt.Sprintf("node %d paused; duration: %d", c.Node, c.Duration)
+	return fmt.Sprintf("node %s paused; duration: %d", c.Node, c.Duration)
 }
 
-func NewRestartFault(nodeId int) Fault {
+func NewRestartFault(nodeId sys.Addr) Fault {
 	return restartFault{
 		Node: nodeId,
 	}
@@ -137,10 +139,10 @@ func (c restartFault) Apply(s *Sim) {
 }
 
 func (c restartFault) String() string {
-	return fmt.Sprintf("node %d restarted", c.Node)
+	return fmt.Sprintf("node %s restarted", c.Node)
 }
 
-func NewResumeFault(nodeId int) Fault {
+func NewResumeFault(nodeId sys.Addr) Fault {
 	return resumeFault{
 		Node: nodeId,
 	}
@@ -171,5 +173,5 @@ func (c resumeFault) Apply(s *Sim) {
 }
 
 func (c resumeFault) String() string {
-	return fmt.Sprintf("node %d resumed with token %d", c.Node, c.Token)
+	return fmt.Sprintf("node %s resumed with token %d", c.Node, c.Token)
 }

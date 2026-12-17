@@ -1,16 +1,14 @@
 package sim
 
 import (
-	"fmt"
+	"hash/fnv"
 	"math/rand/v2"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
-type nodeIdx int
-
-// The harness should not reach float rand
-type Rand interface {
-	Int64N(n int64) int64
-}
+// Rand is sys's: programs must not reach float rand.
+type Rand = sys.Rand
 
 var _ Rand = (*rand.Rand)(nil)
 
@@ -28,14 +26,14 @@ const (
 	// next concern stream goes here
 )
 
-// nodeStream is a stable handle. reseedNode swaps the inner *rand.Rand, so a
-// Rand handed out before a restart keeps working and starts drawing from the
-// new sequence.
-type nodeStream struct {
+// procStream is a stable handle. reseed swaps the inner *rand.Rand, so a Rand
+// handed out before a restart keeps working and starts drawing from the new
+// sequence.
+type procStream struct {
 	r *rand.Rand
 }
 
-func (n *nodeStream) Int64N(x int64) int64 {
+func (n *procStream) Int64N(x int64) int64 {
 	return n.r.Int64N(x)
 }
 
@@ -47,57 +45,37 @@ type streams struct {
 	dup      *rand.Rand
 	fault    *rand.Rand
 	workload *rand.Rand
-
-	// node is indexed by dense node index, not node id.
-	node []*nodeStream
 }
 
-func newStreams(seed uint64, n int) *streams {
-	s := &streams{
-		seed:  seed,
-		delay: NewStream(seed, StreamDelay),
-		loss:  NewStream(seed, StreamLoss),
-		dup:   NewStream(seed, StreamDup),
-		fault: NewStream(seed, StreamFault),
-
+func newStreams(seed uint64) *streams {
+	return &streams{
+		seed:     seed,
+		delay:    NewStream(seed, StreamDelay),
+		loss:     NewStream(seed, StreamLoss),
+		dup:      NewStream(seed, StreamDup),
+		fault:    NewStream(seed, StreamFault),
 		workload: NewStream(seed, StreamWorkload),
-		node:     make([]*nodeStream, n),
 	}
-	for i := range s.node {
-		s.node[i] = &nodeStream{r: NewStream(seed, nodeStreamID(i, 0))}
-	}
-	return s
 }
 
-func (s *streams) at(i nodeIdx) Rand {
-	return s.node[i]
+// proc gives the stream of a process identity, such as n0@2.
+//
+// The identity holds the machine's incarnation, so a restarted machine draws a
+// fresh sequence. Without that, a machine that crash-loops replays the same
+// election timeouts every time, and whole interleavings become unreachable.
+func (s *streams) proc(identity string) *rand.Rand {
+	return NewStream(s.seed, procStreamID(identity))
 }
 
-// reseedNode gives a restarted node a fresh sequence. Without it a node that
-// crash-loops replays the same election timeouts every time, and whole
-// interleavings become unreachable.
-func (s *streams) reseedNode(i nodeIdx, epoch uint64) {
-	s.node[i].r = NewStream(s.seed, nodeStreamID(int(i), epoch)) // swap inner, keep pointer
+// procStreamID is fnv64a("proc" 0x00 identity). Never change it: every saved
+// run depends on it.
+func procStreamID(identity string) uint64 {
+	h := fnv.New64a()
+	h.Write([]byte("proc\x00"))
+	h.Write([]byte(identity))
+	return h.Sum64()
 }
 
 func NewStream(seed, id uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(seed, id))
-}
-
-const (
-	// Node streams start well above the concern ids so the two ranges can never
-	// collide, however many concerns get added.
-	streamNodeBase uint64 = 1 << 32
-	nodeIndexBits         = 24
-	maxNodeIndex          = 1<<nodeIndexBits - 1
-)
-
-// nodeStreamID mixes index and epoch into one id. The index sits in the low
-// bits and the epoch above it, so two (index, epoch) pairs can only collide
-// once epoch<<24 overflows, after 2^40 restarts of one node.
-func nodeStreamID(i int, epoch uint64) uint64 {
-	if i < 0 || i > maxNodeIndex {
-		panic(fmt.Sprintf("sim: node index %d out of range", i))
-	}
-	return streamNodeBase + uint64(i) + epoch<<nodeIndexBits
 }

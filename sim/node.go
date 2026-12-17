@@ -4,7 +4,11 @@
 
 package sim
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/alipourhabibi/detsim/sys"
+)
 
 /*
 Crash:
@@ -69,12 +73,18 @@ func (s Status) String() string {
 }
 
 type node struct {
-	id      int
+	id      sys.Addr // the machine name, which is also its root's address
 	status  Status
-	handler Handler
+	handler sys.Program
 	storage Store
 	factory NodeFactory // kept for restart build
 	clock   nodeClock
+
+	// incarnation is the boot count: 1 on first boot, +1 on every restart. It
+	// is part of the identity, so the random stream and records of a restarted
+	// machine differ from the last life's.
+	incarnation uint64
+	rand        *procStream
 
 	// epoch increments on crash and again on restart. Every event carries the
 	// destination's epoch at schedule time; a mismatch on pop means discard.
@@ -92,18 +102,24 @@ type node struct {
 	pauseToken uint64
 }
 
-func newNode(id int, f NodeFactory, st Store) *node {
+func newNode(id sys.Addr, f NodeFactory, st Store) *node {
 	return &node{
-		id:      id,
-		factory: f,
-		timers:  map[string]uint64{},
-		storage: st,
+		id:          id,
+		factory:     f,
+		timers:      map[string]uint64{},
+		storage:     st,
+		incarnation: 1,
 	}
 }
 
-// Build a node from scratch
-// It is called once at Register time and also at each Restart
-type NodeFactory func(id int) Handler
+// identity is the address with the incarnation: n0@2.
+func (n *node) identity() string {
+	return fmt.Sprintf("%s@%d", n.id, n.incarnation)
+}
+
+// NodeFactory builds a node's program from scratch. It is called once at Start
+// and again at each restart.
+type NodeFactory func(id sys.Addr) sys.Program
 
 type nodeClock struct {
 	offset Duration // fixed disagreement with sim time
@@ -151,8 +167,9 @@ func (n *node) reboot() bool {
 
 	n.epoch++
 	if n.epoch%2 != 0 {
-		panic(fmt.Sprintf("sim: node %d epoch %d is odd after restart", n.id, n.epoch))
+		panic(fmt.Sprintf("sim: node %s epoch %d is odd after restart", n.id, n.epoch))
 	}
+	n.incarnation++
 	n.status = Healthy
 	return true
 }

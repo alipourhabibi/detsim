@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"github.com/alipourhabibi/detsim/sys"
 	"math"
 	"testing"
 )
@@ -11,18 +12,18 @@ func seqN(b []byte) uint64 {
 }
 
 type sender struct {
-	NoOpHandler
-	to       int
+	noopProgram
+	to       sys.Addr
 	sent     uint64
 	count    uint64
 	interval Duration
 }
 
-func (s *sender) OnRestart(ctx *Ctx) {
+func (s *sender) OnStart(ctx sys.Ctx) {
 	ctx.SetTimer("tick", 0)
 }
 
-func (s *sender) OnTimer(ctx *Ctx, name string) {
+func (s *sender) OnTimer(ctx sys.Ctx, name string) {
 	if s.sent >= s.count {
 		return
 	}
@@ -32,7 +33,7 @@ func (s *sender) OnTimer(ctx *Ctx, name string) {
 }
 
 type sink struct {
-	NoOpHandler
+	noopProgram
 }
 
 type sendResult struct {
@@ -48,8 +49,8 @@ func setupSend(
 	t *testing.T,
 	nc NetworkConfig,
 	seed uint64,
-	from int,
-	to int,
+	from sys.Addr,
+	to sys.Addr,
 	count uint64,
 	interval Duration,
 ) *Sim {
@@ -62,9 +63,9 @@ func setupSend(
 		TraceKeep:     KeepAll,
 		NetworkConfig: nc,
 	}
-	s := New(cfg, []int{from, to},
-		func(int) Handler { return &sink{} },
-		WithFactory(from, func(int) Handler {
+	s := New(cfg, []sys.Addr{from, to},
+		func(sys.Addr) sys.Program { return &sink{} },
+		WithFactory(from, func(sys.Addr) sys.Program {
 			return &sender{to: to, count: count, interval: interval}
 		}),
 	)
@@ -74,7 +75,7 @@ func setupSend(
 }
 
 // collect pulls the sends and deliveries for one direction out of the trace.
-func collect(s *Sim, from, to int) sendResult {
+func collect(s *Sim, from, to sys.Addr) sendResult {
 	return sendResult{
 		s: s,
 		sends: s.Trace().Filter(func(e Entry) bool {
@@ -87,7 +88,7 @@ func collect(s *Sim, from, to int) sendResult {
 	}
 }
 
-func runSend(t *testing.T, nc NetworkConfig, seed uint64, from, to int, count uint64, interval Duration) sendResult {
+func runSend(t *testing.T, nc NetworkConfig, seed uint64, from, to sys.Addr, count uint64, interval Duration) sendResult {
 	t.Helper()
 	s := setupSend(t, nc, seed, from, to, count, interval)
 	if err := s.RunUntilQuiescent(); err != nil {
@@ -177,7 +178,7 @@ func uniformMeanTolerance(t *testing.T, n int, maxDelay int64, sigmas float64) f
 
 func TestNetworkDropRateMatchesConfig(t *testing.T) {
 	const (
-		from, to        = 1, 2
+		from, to        = sys.Addr("n1"), sys.Addr("n2")
 		maxDelay        = 10
 		lossPPM         = 200_000 // 20%
 		total           = 10_000
@@ -206,7 +207,7 @@ func TestNetworkDropRateMatchesConfig(t *testing.T) {
 
 func TestNetworkDuplicationRateMatchesConfig(t *testing.T) {
 	const (
-		from, to        = 1, 2
+		from, to        = sys.Addr("n1"), sys.Addr("n2")
 		maxDelay        = 10
 		dupPPM          = 200_000 // 20%
 		total           = 10_000
@@ -235,7 +236,7 @@ func TestNetworkDuplicationRateMatchesConfig(t *testing.T) {
 
 func TestNetworkDelayWithinBounds(t *testing.T) {
 	const (
-		from, to        = 1, 2
+		from, to        = sys.Addr("n1"), sys.Addr("n2")
 		maxDelay        = 30
 		total           = 10_000
 		interval        = 100 // >> maxDelay, so the FIFO cursor never bites
@@ -283,7 +284,7 @@ func TestNetworkDelayWithinBounds(t *testing.T) {
 
 func TestAsymmetricPartitionBlocksOneDirection(t *testing.T) {
 	const (
-		a, b     = 1, 2
+		a, b     = sys.Addr("n1"), sys.Addr("n2")
 		maxDelay = 30
 		total    = 2_000
 		interval = 100
@@ -325,7 +326,7 @@ func TestFIFOModePreservesOrder(t *testing.T) {
 
 	// interval << maxDelay, so messages overlap on the wire and the cursor
 	// actually has work to do.
-	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay)}, 7, 1, 2, total, 10)
+	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay)}, 7, n(1), n(2), total, 10)
 
 	last := -1
 	for i, d := range r.delivers {
@@ -341,7 +342,7 @@ func TestFIFOModePreservesOrder(t *testing.T) {
 func TestReorderingModeActuallyReorders(t *testing.T) {
 	const total, maxDelay = 2_000, 200
 
-	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay), IsReordering: true}, 7, 1, 2, total, 10)
+	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay), IsReordering: true}, 7, n(1), n(2), total, 10)
 
 	inversions, last := 0, -1
 	for _, d := range r.delivers {
@@ -398,51 +399,51 @@ func TestZeroSpreadIsConstant(t *testing.T) {
 // which would silently make bridge topologies unreachable rather than failing
 // anything.
 func TestBridgeNodeCrossesPartition(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1, 2, 3}, noop)
+	s := New(testConfig(1), ids(0, 1, 2, 3), noop)
 	s.Start()
 
-	s.network.partition([]int{0, 1}, []int{2, 3})
+	s.network.partition(ids(0, 1), ids(2, 3))
 
-	if s.network.reachable(0, 2, s.Now()) {
+	if s.network.reachable(n(0), n(2), s.Now()) {
 		t.Fatal("setup: partition did not block 0->2")
 	}
 
 	// Allow rule added after the block: 1 <-> 2 becomes the bridge.
-	s.network.addRule(func(from, to int, _ Time) bool {
-		return (from == 1 && to == 2) || (from == 2 && to == 1)
+	s.network.addRule(func(from, to sys.Addr, _ Time) bool {
+		return (from == n(1) && to == n(2)) || (from == n(2) && to == n(1))
 	}, false)
 
-	if !s.network.reachable(1, 2, s.Now()) {
+	if !s.network.reachable(n(1), n(2), s.Now()) {
 		t.Error("bridge 1->2 blocked; first match is winning")
 	}
-	if !s.network.reachable(2, 1, s.Now()) {
+	if !s.network.reachable(n(2), n(1), s.Now()) {
 		t.Error("bridge 2->1 blocked")
 	}
-	if s.network.reachable(0, 2, s.Now()) {
+	if s.network.reachable(n(0), n(2), s.Now()) {
 		t.Error("allow rule leaked to 0->2; the predicate is too broad")
 	}
 }
 
 func TestOverlappingPartitionsHealIndependently(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1, 2, 3}, noop)
+	s := New(testConfig(1), ids(0, 1, 2, 3), noop)
 	s.Start()
 
-	split := s.network.partition([]int{0, 1}, []int{2, 3})
-	s.network.isolate(3)
+	split := s.network.partition(ids(0, 1), ids(2, 3))
+	s.network.isolate(n(3))
 
-	if s.network.reachable(0, 2, s.Now()) {
+	if s.network.reachable(n(0), n(2), s.Now()) {
 		t.Fatal("setup: partition not applied")
 	}
-	if s.network.reachable(2, 3, s.Now()) {
+	if s.network.reachable(n(2), n(3), s.Now()) {
 		t.Fatal("setup: isolate not applied")
 	}
 
 	s.network.heal(split)
 
-	if !s.network.reachable(0, 2, s.Now()) {
+	if !s.network.reachable(n(0), n(2), s.Now()) {
 		t.Error("healing the partition did not restore 0->2")
 	}
-	if s.network.reachable(2, 3, s.Now()) {
+	if s.network.reachable(n(2), n(3), s.Now()) {
 		t.Error("healing the partition also removed the isolate rule")
 	}
 }
@@ -450,29 +451,29 @@ func TestOverlappingPartitionsHealIndependently(t *testing.T) {
 // A scheduled heal can fire after a reset already cleared its rule. That is
 // normal, not an error.
 func TestHealUnknownRuleIsNoOp(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, noop)
+	s := New(testConfig(1), ids(0, 1), noop)
 	s.Start()
 
 	s.network.heal(RuleID(9999)) // never existed
 
-	if !s.network.reachable(0, 1, s.Now()) {
+	if !s.network.reachable(n(0), n(1), s.Now()) {
 		t.Fatal("healing an unknown rule broke reachability")
 	}
 }
 
 func TestIsolateBlocksBothDirections(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1, 2}, noop)
+	s := New(testConfig(1), ids(0, 1, 2), noop)
 	s.Start()
 
-	s.network.isolate(1)
+	s.network.isolate(n(1))
 
-	if s.network.reachable(1, 0, s.Now()) {
+	if s.network.reachable(n(1), n(0), s.Now()) {
 		t.Error("isolated node can still send")
 	}
-	if s.network.reachable(0, 1, s.Now()) {
+	if s.network.reachable(n(0), n(1), s.Now()) {
 		t.Error("isolated node can still receive")
 	}
-	if !s.network.reachable(0, 2, s.Now()) {
+	if !s.network.reachable(n(0), n(2), s.Now()) {
 		t.Error("isolate leaked to an unrelated pair")
 	}
 }
@@ -480,13 +481,13 @@ func TestIsolateBlocksBothDirections(t *testing.T) {
 // resetConnection models a TCP reset: ordering guarantees restart from scratch,
 // so the FIFO cursor must go back to zero.
 func TestResetConnectionClearsFIFOCursor(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, noop)
+	s := New(testConfig(1), ids(0, 1), noop)
 	s.Start()
 
-	l := s.network.link(0, 1)
+	l := s.network.link(n(0), n(1))
 	l.lastArrival = 5000
 
-	s.network.resetConnection(0, 1)
+	s.network.resetConnection(n(0), n(1))
 
 	if l.lastArrival != 0 {
 		t.Fatalf("lastArrival = %d after reset, want 0", l.lastArrival)
@@ -496,28 +497,28 @@ func TestResetConnectionClearsFIFOCursor(t *testing.T) {
 // A reset drops what is already on the wire, but not what is sent after it.
 func TestResetConnectionDropsInFlight(t *testing.T) {
 	var got []int64
-	factory := func(id int) Handler {
-		if id == 0 {
+	factory := func(id sys.Addr) sys.Program {
+		if id == n(0) {
 			return effectHandler{
-				onRestart: func(c *Ctx) {
-					c.Send(1, msg(1)) // arrives t=10, reset at t=5 kills it
+				onRestart: func(c sys.Ctx) {
+					c.Send(n(1), msg(1)) // arrives t=10, reset at t=5 kills it
 					c.SetTimer("again", 20)
 				},
-				onTimer: func(c *Ctx, _ string) {
-					c.Send(1, msg(2)) // sent after the reset, must arrive
+				onTimer: func(c sys.Ctx, _ string) {
+					c.Send(n(1), msg(2)) // sent after the reset, must arrive
 				},
 			}
 		}
 		return effectHandler{
-			onMessage: func(_ *Ctx, _ int, m []byte) {
+			onMessage: func(_ sys.Ctx, _ sys.Addr, m []byte) {
 				got = append(got, msgN(m))
 			},
 		}
 	}
 
-	s := New(delayedConfig(1, 10), []int{0, 1}, factory)
+	s := New(delayedConfig(1, 10), ids(0, 1), factory)
 	s.Start()
-	s.ScheduleFault(5, NewResetConnectionFault(0, 1))
+	s.ScheduleFault(5, NewResetConnectionFault(n(0), n(1)))
 
 	if err := s.RunUntilQuiescent(); err != nil {
 		t.Fatal(err)
@@ -532,29 +533,31 @@ func TestResetConnectionDropsInFlight(t *testing.T) {
 }
 
 type oneShot struct {
-	NoOpHandler
+	noopProgram
 	got []int64
 }
 
-func (n *oneShot) OnMessage(_ *Ctx, _ int, m []byte) { n.got = append(n.got, msgN(m)) }
+func (n *oneShot) OnMessage(_ sys.Ctx, _ sys.Addr, m []byte) { n.got = append(n.got, msgN(m)) }
 
 // after reordering is turned off, a new message must not pass one that
 // is still in flight
 func TestFIFOAfterReorderingOff(t *testing.T) {
-	made := map[int]*oneShot{}
+	made := map[sys.Addr]*oneShot{}
 	cfg := delayedConfig(1, 100)
 	cfg.NetworkConfig.IsReordering = true
-	s := New(cfg, []int{0, 1}, stable(made, func(int) *oneShot { return &oneShot{} }))
+	s := New(cfg, ids(0, 1), stable(made, func(sys.Addr) *oneShot { return &oneShot{} }))
 	s.Start()
 
-	s.send(1, 0, msg(1)) // lands at 100
-	s.network.setReordering(1, 0, false)
-	s.network.link(1, 0).delay = Constant{D: 5}
-	s.send(1, 0, msg(2)) // would land at 5
+	s.send(n(1), n(0), msg(1)) // lands at 100
+	s.network.setReordering(n(1), n(0), false)
+	s.network.link(n(1), n(0)).delay = Constant{D: 5}
+	s.send(n(1), n(0), msg(2)) // would land at 5
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
-	if got := made[0].got; len(got) != 2 || got[0] != 1 {
+	if got := made[n(0)].got; len(got) != 2 || got[0] != 1 {
 		t.Fatalf("got %v, want [1 2]", got)
 	}
 }
+
+func (*sender) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}

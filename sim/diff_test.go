@@ -27,8 +27,8 @@ func TestFirstDivergenceUsesChronologicalOrder(t *testing.T) {
 // same time must not count as equal
 func TestFirstDivergenceComparesNotes(t *testing.T) {
 	a, b := NewTrace(TraceHashEvents, KeepAll), NewTrace(TraceHashEvents, KeepAll)
-	a.Note(EnWrite, 5, 0, "a", 1)
-	b.Note(EnWrite, 5, 0, "b", 1)
+	a.Note(EnWrite, 5, n(0), "a", 1)
+	b.Note(EnWrite, 5, n(0), "b", 1)
 	if FirstDivergence(a, b) == nil {
 		t.Fatal("write a and write b look the same")
 	}
@@ -36,8 +36,8 @@ func TestFirstDivergenceComparesNotes(t *testing.T) {
 
 func TestFirstDivergenceComparesTimerNames(t *testing.T) {
 	a, b := NewTrace(TraceHashEvents, KeepAll), NewTrace(TraceHashEvents, KeepAll)
-	a.Record(Event{At: 10, Seq: 1, Kind: EvTimer, Target: 0, Source: -1, Name: "election"})
-	b.Record(Event{At: 10, Seq: 1, Kind: EvTimer, Target: 0, Source: -1, Name: "heartbeat"})
+	a.Record(Event{At: 10, Seq: 1, Kind: EvTimer, Target: n(0), Source: "", Name: "election"})
+	b.Record(Event{At: 10, Seq: 1, Kind: EvTimer, Target: n(0), Source: "", Name: "heartbeat"})
 	if FirstDivergence(a, b) == nil {
 		t.Fatal("timer election and timer heartbeat look the same")
 	}

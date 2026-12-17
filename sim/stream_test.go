@@ -1,6 +1,10 @@
 package sim
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
+)
 
 func TestStreamsAreIndependent(t *testing.T) {
 	delays := func(withExtraFault bool) []Time {
@@ -8,18 +12,18 @@ func TestStreamsAreIndependent(t *testing.T) {
 		cfg.NetworkConfig = NetworkConfig{
 			Delay: DelaySpec{Kind: DelayUniform, Base: 10, Spread: 50},
 		}
-		s := New(cfg, []int{0, 1},
-			func(id int) Handler {
-				if id == 0 {
-					return &pingOnTimer{peer: 1}
+		s := New(cfg, ids(0, 1),
+			func(id sys.Addr) sys.Program {
+				if id == n(0) {
+					return &pingOnTimer{peer: n(1)}
 				}
-				return NoOpHandler{}
+				return noopProgram{}
 			})
 		s.Start()
 
 		if withExtraFault {
 			// Consumes the fault stream. Must not move the delay stream.
-			s.ScheduleFault(1, NewPauseFault(1, 1))
+			s.ScheduleFault(1, NewPauseFault(n(1), 1))
 		}
 		if err := s.RunUntil(200); err != nil {
 			t.Fatal(err)
@@ -53,16 +57,16 @@ func TestPartitionDoesNotShiftLossStream(t *testing.T) {
 	drawsAfter := func(partition bool) int64 {
 		cfg := testConfig(11)
 		cfg.NetworkConfig = NetworkConfig{LossPPM: 300_000}
-		s := New(cfg, []int{0, 1},
-			func(id int) Handler {
-				if id == 0 {
-					return &pingOnTimer{peer: 1}
+		s := New(cfg, ids(0, 1),
+			func(id sys.Addr) sys.Program {
+				if id == n(0) {
+					return &pingOnTimer{peer: n(1)}
 				}
-				return NoOpHandler{}
+				return noopProgram{}
 			})
 		s.Start()
 		if partition {
-			s.network.partition([]int{0}, []int{1})
+			s.network.partition(ids(0), ids(1))
 		}
 		if err := s.RunUntil(200); err != nil {
 			t.Fatal(err)
@@ -82,11 +86,11 @@ func TestStateFoldOrderIsStable(t *testing.T) {
 	run := func() uint64 {
 		cfg := testConfig(13)
 		cfg.TraceLevel = TraceHashEventsAndState
-		s := New(cfg, []int{9, 3, 7, 1},
-			func(id int) Handler {
-				peer := 1
-				if id == 1 {
-					peer = 3
+		s := New(cfg, ids(9, 3, 7, 1),
+			func(id sys.Addr) sys.Program {
+				peer := n(1)
+				if id == n(1) {
+					peer = n(3)
 				}
 				return &pingOnTimer{peer: peer}
 			})

@@ -3,15 +3,32 @@ package lockserver
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
+	"strconv"
+	"strings"
 
 	"github.com/alipourhabibi/detsim/protocol/lockserver"
 	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
 )
+
+// Addr is the machine of protocol node id: n0 is the server, n1 and up are
+// clients. The protocol counts nodes, the kernel names them.
+func Addr(id int) sys.Addr {
+	return sys.Addr("n" + strconv.Itoa(id))
+}
+
+// ID reads back what Addr wrote.
+func ID(a sys.Addr) int {
+	id, err := strconv.Atoi(strings.TrimPrefix(string(a), "n"))
+	if err != nil || !strings.HasPrefix(string(a), "n") {
+		panic(fmt.Sprintf("lockserver: %q is no lockserver node", a))
+	}
+	return id
+}
 
 // injector reaches through the Turn to the Ctx that is live right now.
 type injector struct {
-	turn *sim.Turn
+	turn *sys.Turn
 }
 
 func (i injector) Buggify(site string) bool {
@@ -24,32 +41,32 @@ const (
 )
 
 type transport struct {
-	turn *sim.Turn
+	turn *sys.Turn
 }
 
 func (t *transport) Send(to int, msg lockserver.Msg) {
-	t.turn.Ctx().Send(to, lockserver.Encode(msg))
+	t.turn.Ctx().Send(Addr(to), lockserver.Encode(msg))
 }
 
 type storage struct {
-	turn *sim.Turn
+	turn *sys.Turn
 }
 
 func (s *storage) Get(key string) ([]byte, bool) {
-	return s.turn.Ctx().Get(key)
+	return s.turn.Ctx().Volume("data").Get(key)
 }
 
 func (s *storage) Put(key string, value []byte) {
-	s.turn.Ctx().Put(key, value)
+	s.turn.Ctx().Volume("data").Put(key, value)
 }
 
 func (s *storage) Sync() {
-	s.turn.Ctx().Sync()
+	s.turn.Ctx().Volume("data").Sync()
 }
 
 type timers struct {
-	turn *sim.Turn
-	work sim.Rand // the workload stream
+	turn *sys.Turn
+	work sys.Rand // the workload stream
 }
 
 func (t *timers) SetTimer(name string, afterMs int64) {
@@ -67,31 +84,28 @@ func (t *timers) CancelTimer(name string) {
 
 type ServerDriver struct {
 	node *lockserver.Server
-	turn *sim.Turn
+	turn *sys.Turn
 }
 
-func (d *ServerDriver) StateDigest(_ *sim.Ctx, w io.Writer) {
-	var buf [9]byte
-	buf[0] = 's'
-	binary.LittleEndian.PutUint64(buf[1:], uint64(int64(d.node.LastGranted)))
-	w.Write(buf[:])
+func (d *ServerDriver) AppendDigest(_ sys.View, b []byte) []byte {
+	b = append(b, 's')
+	return binary.LittleEndian.AppendUint64(b, uint64(int64(d.node.LastGranted)))
 }
 
-func (d *ServerDriver) StateString(_ *sim.Ctx) string {
+func (d *ServerDriver) StateString(sys.View) string {
 	return fmt.Sprintf("granted=%d", d.node.LastGranted)
 }
 
-func (d *ClientDriver) StateDigest(_ *sim.Ctx, w io.Writer) {
-	var buf [10]byte
-	buf[0] = 'c'
+func (d *ClientDriver) AppendDigest(_ sys.View, b []byte) []byte {
+	var holding byte
 	if d.node.Holding {
-		buf[1] = 1
+		holding = 1
 	}
-	binary.LittleEndian.PutUint64(buf[2:], d.node.Attempt())
-	w.Write(buf[:])
+	b = append(b, 'c', holding)
+	return binary.LittleEndian.AppendUint64(b, d.node.Attempt())
 }
 
-func (d *ClientDriver) StateString(_ *sim.Ctx) string {
+func (d *ClientDriver) StateString(sys.View) string {
 	if d.node.Holding {
 		return "HOLDING attempt=" + lockserver.AttemptString(d.node.Attempt())
 	}
@@ -102,19 +116,21 @@ func (d *ServerDriver) Node() *lockserver.Server {
 	return d.node
 }
 
-func (d *ServerDriver) OnRestart(ctx *sim.Ctx) {
+func (d *ServerDriver) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (d *ServerDriver) OnStart(ctx sys.Ctx) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 	d.node.Start()
 }
 
-func (d *ServerDriver) OnTimer(ctx *sim.Ctx, name string) {
+func (d *ServerDriver) OnTimer(ctx sys.Ctx, name string) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 	// the server has no timers
 }
 
-func (d *ServerDriver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
+func (d *ServerDriver) OnMessage(ctx sys.Ctx, from sys.Addr, data []byte) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
@@ -124,9 +140,9 @@ func (d *ServerDriver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
 	}
 	switch m := msg.(type) {
 	case lockserver.Acquire:
-		d.node.OnAcquire(from, m)
+		d.node.OnAcquire(ID(from), m)
 	case lockserver.Release:
-		d.node.OnRelease(from, m)
+		d.node.OnRelease(ID(from), m)
 	default:
 		panic(fmt.Sprintf("lockserver: server got %T", msg))
 	}
@@ -134,7 +150,7 @@ func (d *ServerDriver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
 
 type ClientDriver struct {
 	node    *lockserver.Client
-	turn    *sim.Turn
+	turn    *sys.Turn
 	history *sim.History
 	sim     *sim.Sim // history uses sim time, not the node clock, which can be skewed
 }
@@ -143,15 +159,17 @@ func (d *ClientDriver) Node() *lockserver.Client {
 	return d.node
 }
 
-func (d *ClientDriver) OnRestart(ctx *sim.Ctx) {
+func (d *ClientDriver) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (d *ClientDriver) OnStart(ctx sys.Ctx) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
 	d.node.Start()
-	d.history.Invoke(d.sim.Now(), d.node.Id, opAcquire, d.node.Attempt())
+	d.history.Invoke(d.sim.Now(), Addr(d.node.Id), opAcquire, d.node.Attempt())
 }
 
-func (d *ClientDriver) OnTimer(ctx *sim.Ctx, name string) {
+func (d *ClientDriver) OnTimer(ctx sys.Ctx, name string) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
@@ -162,21 +180,21 @@ func (d *ClientDriver) OnTimer(ctx *sim.Ctx, name string) {
 	switch name {
 	case "retry":
 		// The protocol gave up on prev and sent a new one.
-		d.history.Abandon(d.node.Id, prev)
-		d.history.Invoke(d.sim.Now(), d.node.Id, opAcquire, d.node.Attempt())
+		d.history.Abandon(Addr(d.node.Id), prev)
+		d.history.Invoke(d.sim.Now(), Addr(d.node.Id), opAcquire, d.node.Attempt())
 
 	case "lease":
 		// The lease ran out. The protocol sent a Release and schedule retry.
 		// No reply is coming, so it is Unknown from the moment it is sent.
-		d.history.Invoke(d.sim.Now(), d.node.Id, opRelease, prev)
+		d.history.Invoke(d.sim.Now(), Addr(d.node.Id), opRelease, prev)
 
 		// The protocol ignores answers to old attempts, in OnGranted. This does the
 		// same, so both agree on which answers count.
-		d.history.Abandon(d.node.Id, prev)
+		d.history.Abandon(Addr(d.node.Id), prev)
 	}
 }
 
-func (d *ClientDriver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
+func (d *ClientDriver) OnMessage(ctx sys.Ctx, from sys.Addr, data []byte) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
@@ -189,18 +207,18 @@ func (d *ClientDriver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
 		panic(fmt.Sprintf("lockserver: client got %T", msg))
 	}
 
-	d.history.Complete(d.sim.Now(), d.node.Id, m.Attempt)
+	d.history.Complete(d.sim.Now(), Addr(d.node.Id), m.Attempt)
 
 	d.node.OnGranted(m)
 }
 
 type Cluster struct {
 	Sim     *sim.Sim
-	Server  int
-	Clients []int
+	Server  sys.Addr
+	Clients []sys.Addr
 
 	server  *ServerDriver
-	clients map[int]*ClientDriver
+	clients map[sys.Addr]*ClientDriver
 
 	leaseMs int64 // needed by CheckHistory to tell a leak from a truncated run
 }
@@ -210,8 +228,8 @@ type Cluster struct {
 // This is the safety invariant of a lock service: the list never has more than
 // one entry. If it does, mutual exclusion is broken, and whatever the lock was
 // protecting has two writers.
-func (c *Cluster) Holders() []int {
-	var out []int
+func (c *Cluster) Holders() []sys.Addr {
+	var out []sys.Addr
 	for _, id := range c.Clients { // sorted list, not a map: order must be stable
 		// a crashed client's driver is kept until restart, but nobody is
 		// inside the critical section on a dead node
@@ -235,38 +253,38 @@ func (c *Cluster) ServerOwner() int {
 	return int(int64(binary.LittleEndian.Uint64(v)))
 }
 
-// Build makes a cluster: node 0 is the server, the rest are clients.
+// Build makes a cluster: machine n0 is the server, n1 and up are clients.
 func Build(cfg sim.Config, clientCount int, retryMs, holdMs int64) *Cluster {
 	const serverID = 0
 
-	ids := []int{serverID}
-	var clientIDs []int
+	ids := []sys.Addr{Addr(serverID)}
+	var clientIDs []sys.Addr
 	for i := 1; i <= clientCount; i++ {
-		ids = append(ids, i)
-		clientIDs = append(clientIDs, i)
+		ids = append(ids, Addr(i))
+		clientIDs = append(clientIDs, Addr(i))
 	}
 
 	c := &Cluster{
-		Server:  serverID,
+		Server:  Addr(serverID),
 		Clients: clientIDs,
-		clients: map[int]*ClientDriver{},
+		clients: map[sys.Addr]*ClientDriver{},
 		leaseMs: holdMs,
 	}
 
-	serverFactory := func(id int) sim.Handler {
-		turn := &sim.Turn{}
+	serverFactory := func(id sys.Addr) sys.Program {
+		turn := &sys.Turn{}
 		d := &ServerDriver{
-			node: lockserver.NewServer(id, &transport{turn}, &storage{turn}, &injector{turn}),
+			node: lockserver.NewServer(ID(id), &transport{turn}, &storage{turn}, &injector{turn}),
 			turn: turn,
 		}
 		c.server = d
 		return d
 	}
 
-	clientFactory := func(id int) sim.Handler {
-		turn := &sim.Turn{}
+	clientFactory := func(id sys.Addr) sys.Program {
+		turn := &sys.Turn{}
 		d := &ClientDriver{
-			node: lockserver.NewClient(id, serverID, retryMs, holdMs,
+			node: lockserver.NewClient(ID(id), serverID, retryMs, holdMs,
 				&transport{turn}, &timers{turn, c.Sim.Workload()}, &storage{turn}, &injector{turn}),
 			turn:    turn,
 			history: c.Sim.History(),
@@ -276,7 +294,7 @@ func Build(cfg sim.Config, clientCount int, retryMs, holdMs int64) *Cluster {
 		return d
 	}
 
-	opts := []sim.Option{sim.WithFactory(serverID, serverFactory)}
+	opts := []sim.Option{sim.WithFactory(Addr(serverID), serverFactory)}
 	c.Sim = sim.New(cfg, ids, clientFactory, opts...)
 
 	c.Sim.AddInvariant(c.checkMutualExclusion)
@@ -298,8 +316,8 @@ func (c *Cluster) CheckHistory() error {
 	spans := c.Sim.History().Spans(opAcquire, opRelease, now)
 
 	if a, b, found := sim.Overlapping(spans); found {
-		return fmt.Errorf("client %d held the lock from t=%d (op%d) while "+
-			"client %d was granted it at t=%d (op%d)",
+		return fmt.Errorf("client %s held the lock from t=%d (op%d) while "+
+			"client %s was granted it at t=%d (op%d)",
 			a.Client, a.From, a.Op.ID, b.Client, b.From, b.Op.ID)
 	}
 
@@ -313,7 +331,7 @@ func (c *Cluster) CheckHistory() error {
 		// a paused client can't release, its lease timer is held back
 		// with it. Crashed ones are closed by the crash already.
 		if c.Sim.Status(s.Client) == sim.Healthy {
-			return fmt.Errorf("client %d was granted the lock at t=%d (op%d) "+
+			return fmt.Errorf("client %s was granted the lock at t=%d (op%d) "+
 				"and never gave it back", s.Client, s.From, s.Op.ID)
 		}
 	}

@@ -4,15 +4,17 @@ import (
 	"fmt"
 	"hash/fnv"
 	"slices"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 // Buggify says whether to take the bad path at a marked place in the protocol.
-func (c *Ctx) Buggify(name string) bool {
-	c.checkWrite() // same reason as Rand
+func (c *ctx) Buggify(name string) bool {
+	c.check()
 	return c.sim.buggify(c.self, name)
 }
 
-func (s *Sim) buggify(node int, name string) bool {
+func (s *Sim) buggify(node sys.Addr, name string) bool {
 	// Count every visit, even when off. Without this you cannot tell a point
 	// that never fired from a point the code never reached. See BuggifyCounts.
 	s.buggifySeen[name]++

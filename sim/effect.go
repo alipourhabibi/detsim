@@ -1,6 +1,10 @@
 package sim
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/alipourhabibi/detsim/sys"
+)
 
 type EffectKind uint8
 
@@ -42,7 +46,7 @@ func (e Effect) String() string {
 	case EfSetTimer:
 		return fmt.Sprintf("setTimer %q after=%d", e.Name, e.After)
 	case EfSend:
-		return fmt.Sprintf("send ->%d %s", e.To, FormatData(e.Data))
+		return fmt.Sprintf("send ->%s %s", e.To, FormatData(e.Data))
 	case EfDelete:
 		return fmt.Sprintf("delete %q", e.Key)
 	default:
@@ -52,7 +56,7 @@ func (e Effect) String() string {
 
 type Effect struct {
 	Kind  EffectKind
-	To    int
+	To    sys.Addr
 	Data  []byte // EfSend: the body, already copied
 	Name  string
 	After Duration

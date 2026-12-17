@@ -2,6 +2,7 @@ package sim
 
 import (
 	"errors"
+	"github.com/alipourhabibi/detsim/sys"
 	"sync"
 	"testing"
 )
@@ -9,13 +10,13 @@ import (
 var fakeErr = errors.New("fake failure")
 
 func trivialBuild(seed uint64) (*Sim, uint64) {
-	return New(testConfig(seed), []int{0, 1}, noop), seed
+	return New(testConfig(seed), ids(0, 1), noop), seed
 }
 
 // A build whose nodes produce events, so the plan has something to hit.
 func realBuild(seed uint64) (*Sim, uint64) {
-	s := New(testConfig(seed), []int{0, 1},
-		func(id int) Handler { return &pingOnTimer{peer: 1 - id} })
+	s := New(testConfig(seed), ids(0, 1),
+		func(id sys.Addr) sys.Program { return &pingOnTimer{peer: other(id)} })
 	return s, seed
 }
 
@@ -80,7 +81,7 @@ func TestSweepReturnsNilWhenNothingFails(t *testing.T) {
 
 func TestSweepFailureIsReproducible(t *testing.T) {
 	gen := func(seed uint64, r Rand) *Plan {
-		return GeneratePlan(testPlanConfig(), []int{0, 1}, seed, r)
+		return GeneratePlan(testPlanConfig(), ids(0, 1), seed, r)
 	}
 
 	check := func(s *Sim, seed uint64) error {
@@ -120,7 +121,7 @@ func TestSweepReportsGeneratedPlan(t *testing.T) {
 	var generated *Plan
 
 	gen := func(seed uint64, r Rand) *Plan {
-		generated = GeneratePlan(testPlanConfig(), []int{0, 1}, seed, r)
+		generated = GeneratePlan(testPlanConfig(), ids(0, 1), seed, r)
 		return generated
 	}
 
@@ -149,7 +150,7 @@ func TestSweepKeepsTraceOnlyForTheFailure(t *testing.T) {
 		return nil
 	}
 	gen := func(seed uint64, r Rand) *Plan {
-		return GeneratePlan(testPlanConfig(), []int{0, 1}, seed, r)
+		return GeneratePlan(testPlanConfig(), ids(0, 1), seed, r)
 	}
 
 	f, _ := Sweep(1, 6, gen, realBuild, check)
@@ -174,7 +175,7 @@ func TestSweepIsDeterministic(t *testing.T) {
 		out := map[uint64]string{}
 
 		gen := func(seed uint64, r Rand) *Plan {
-			p := GeneratePlan(testPlanConfig(), []int{0, 1, 2}, seed, r)
+			p := GeneratePlan(testPlanConfig(), ids(0, 1, 2), seed, r)
 
 			mu.Lock()
 			out[seed] = p.String()

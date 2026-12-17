@@ -1,16 +1,18 @@
 package sim
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestReadingTheHistoryDoesNotCloseIt(t *testing.T) {
 	h := newHistory()
-	h.Invoke(10, 1, "write", 7)
+	h.Invoke(10, n(1), "write", 7)
 
 	if got := h.Ops()[0].Outcome; got != Unknown {
 		t.Fatalf("an operation still waiting reads %v, want unknown", got)
 	}
 
-	h.Complete(20, 1, 7)
+	h.Complete(20, n(1), 7)
 
 	ops := h.Ops()
 	if len(ops) != 1 {
@@ -27,7 +29,7 @@ func TestReadingTheHistoryDoesNotCloseIt(t *testing.T) {
 // Counts reports the real state, so a harness can still see what is in flight.
 func TestCountsReportsOpenOperations(t *testing.T) {
 	h := newHistory()
-	h.Invoke(10, 1, "write", 7)
+	h.Invoke(10, n(1), "write", 7)
 
 	if ok, unknown, open := h.Counts(); ok != 0 || unknown != 0 || open != 1 {
 		t.Fatalf("counts = ok %d, unknown %d, open %d; want 0, 0, 1", ok, unknown, open)
@@ -45,17 +47,17 @@ func TestRunModesDoNotEndTheHistory(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := New(testConfig(1), []int{0, 1}, noop)
+			s := New(testConfig(1), ids(0, 1), noop)
 			s.Start()
 
-			s.History().Invoke(s.Now(), 0, "write", 1)
+			s.History().Invoke(s.Now(), n(0), "write", 1)
 
 			if err := tc.run(s); err != nil {
 				t.Fatal(err)
 			}
 
 			// Phase two: the reply the client was waiting for.
-			s.History().Complete(s.Now(), 0, 1)
+			s.History().Complete(s.Now(), n(0), 1)
 
 			ops := s.History().Ops()
 			if len(ops) != 1 {
@@ -73,15 +75,15 @@ func TestRunModesDoNotEndTheHistory(t *testing.T) {
 // neighbours misses that c1[0,100) and c2[50,60) overlap
 func TestOverlappingLooksPastNeighbours(t *testing.T) {
 	spans := []Span{
-		{Client: 1, From: 0, To: 100},
-		{Client: 1, From: 10, To: 20},
-		{Client: 2, From: 50, To: 60},
+		{Client: n(1), From: 0, To: 100},
+		{Client: n(1), From: 10, To: 20},
+		{Client: n(2), From: 50, To: 60},
 	}
 	a, b, ok := Overlapping(spans)
 	if !ok {
 		t.Fatal("missed c1[0,100) and c2[50,60)")
 	}
-	if a.Client != 1 || a.To != 100 || b.Client != 2 {
+	if a.Client != n(1) || a.To != 100 || b.Client != n(2) {
 		t.Fatalf("got %+v and %+v", a, b)
 	}
 }
@@ -90,9 +92,9 @@ func TestOverlappingLooksPastNeighbours(t *testing.T) {
 // ends at the crash, not at the end of the run
 func TestCrashEndsSpan(t *testing.T) {
 	h := newHistory()
-	h.Invoke(10, 1, "acquire", 1)
-	h.Complete(20, 1, 1)
-	h.abandonClient(1, 50)
+	h.Invoke(10, n(1), "acquire", 1)
+	h.Complete(20, n(1), 1)
+	h.abandonClient(n(1), 50)
 	spans := h.Spans("acquire", "release", 1000)
 	if len(spans) != 1 || spans[0].To != 50 {
 		t.Fatalf("got %+v, want one span ending at the crash, t=50", spans)
@@ -102,9 +104,9 @@ func TestCrashEndsSpan(t *testing.T) {
 // a span closed exactly at the end of the run is closed, not left open
 func TestSpanClosedAtEndIsNotUnclosed(t *testing.T) {
 	h := newHistory()
-	h.Invoke(10, 1, "acquire", 1)
-	h.Complete(20, 1, 1)
-	h.Invoke(100, 1, "release", 2)
+	h.Invoke(10, n(1), "acquire", 1)
+	h.Complete(20, n(1), 1)
+	h.Invoke(100, n(1), "release", 2)
 	if open := Unclosed(h.Spans("acquire", "release", 100)); len(open) != 0 {
 		t.Fatalf("span released at the last instant reported as unclosed: %+v", open)
 	}

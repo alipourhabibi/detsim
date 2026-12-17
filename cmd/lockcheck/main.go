@@ -35,6 +35,7 @@ import (
 	lockharness "github.com/alipourhabibi/detsim/harness/lockserver"
 	"github.com/alipourhabibi/detsim/protocol/lockserver"
 	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 const (
@@ -79,9 +80,9 @@ func main() {
 			"(and the skip-sync bug) are compiled out")
 	}
 
-	c := &checker{nodes: []int{0}, keep: sim.KeepAll, states: map[uint64]bool{}} // 0 is the server
+	c := &checker{nodes: []sys.Addr{lockharness.Addr(0)}, keep: sim.KeepAll, states: map[uint64]bool{}} // 0 is the server
 	for i := 1; i <= clients; i++ {
-		c.nodes = append(c.nodes, i)
+		c.nodes = append(c.nodes, lockharness.Addr(i))
 	}
 
 	if *rerun {
@@ -96,7 +97,7 @@ func main() {
 
 // checker holds the cluster from the most recent build.
 type checker struct {
-	nodes []int
+	nodes []sys.Addr
 	keep  int // trace entries to keep: none while shrinking, all for a report
 
 	mu     sync.Mutex

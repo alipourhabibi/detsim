@@ -1,19 +1,21 @@
 package sim
 
-import "fmt"
+import (
+	"fmt"
 
-// Time is an absolute instant in virtual microseconds since the run began.
-type Time int64
+	"github.com/alipourhabibi/detsim/sys"
+)
 
-// Duration is a span of virtual microseconds. Distinct from Time so a duration
-// can never be passed where an instant is expected.
-type Duration int64
+// Time and Duration are sys's, here so the kernel's own code reads short.
+type (
+	Time     = sys.Time
+	Duration = sys.Duration
+)
 
-// The unit is fixed: changing it changes every saved run.
 const (
-	Microsecond Duration = 1
-	Millisecond          = 1000 * Microsecond
-	Second               = 1000 * Millisecond
+	Microsecond = sys.Microsecond
+	Millisecond = sys.Millisecond
+	Second      = sys.Second
 )
 
 type EventKind uint8
@@ -25,21 +27,13 @@ const (
 	EvFault                    // the harness changes the simulator
 )
 
-func (t Time) Add(d Duration) Time {
-	return t + Time(d)
-}
-
-func (t Time) Sub(u Time) Duration {
-	return Duration(t - u)
-}
-
 type Event struct {
 	At     Time
 	Seq    uint64 // assigned by Sim at insertion; makes ordering total
 	Kind   EventKind
-	Target int
-	Source int    // sender; -1 for timers
-	Parent uint64 // Seq of the event that caused this one; 0 if root
+	Target sys.Addr
+	Source sys.Addr // sender; empty for timers
+	Parent uint64   // Seq of the event that caused this one; 0 if root
 
 	Epoch uint64 // destination's epoch at schedule time; stale => discard
 	Conn  uint64 // EvDeliver only: link epoch at send time; stale => discard
@@ -73,7 +67,7 @@ func (k EventKind) String() string {
 func (e Event) Describe() string {
 	switch e.Kind {
 	case EvDeliver:
-		return fmt.Sprintf("deliver %d->%d ep=%d %s", e.Source, e.Target, e.Epoch, FormatData(e.Data))
+		return fmt.Sprintf("deliver %s->%s ep=%d %s", e.Source, e.Target, e.Epoch, FormatData(e.Data))
 	case EvTimer:
 		return fmt.Sprintf("timer %q tok=%d", e.Name, e.Token)
 	case EvRestart:

@@ -7,24 +7,24 @@ import (
 
 func TestFaultHashAgreesWithEqual(t *testing.T) {
 	faults := []Fault{
-		crashFault{Node: 1},
-		crashFault{Node: 1, WipeDisk: true},
-		crashFault{Node: 1, Downtime: 500},
-		crashFault{Node: 2},
-		pauseFault{Node: 1, Duration: 10},
-		pauseFault{Node: 1, Duration: 20},
-		restartFault{Node: 1},
-		restartFault{Node: 2},
-		resumeFault{Node: 1},
-		resumeFault{Node: 1, Token: 2},
+		crashFault{Node: n(1)},
+		crashFault{Node: n(1), WipeDisk: true},
+		crashFault{Node: n(1), Downtime: 500},
+		crashFault{Node: n(2)},
+		pauseFault{Node: n(1), Duration: 10},
+		pauseFault{Node: n(1), Duration: 20},
+		restartFault{Node: n(1)},
+		restartFault{Node: n(2)},
+		resumeFault{Node: n(1)},
+		resumeFault{Node: n(1), Token: 2},
 		healFault{ID: 0},
 		healFault{ID: 3},
-		isolateFault{Node: 1},
-		partitionFault{A: []int{1, 2}, B: []int{3}},
-		partitionFault{A: []int{1}, B: []int{2, 3}},
-		lossLinkFault{From: 0, To: 1, DropPPM: 100},
-		duplicateLinkFault{From: 0, To: 1, DuplicatePPM: 100},
-		resetConnectionFault{From: 0, To: 1},
+		isolateFault{Node: n(1)},
+		partitionFault{A: ids(1, 2), B: ids(3)},
+		partitionFault{A: ids(1), B: ids(2, 3)},
+		lossLinkFault{From: n(0), To: n(1), DropPPM: 100},
+		duplicateLinkFault{From: n(0), To: n(1), DuplicatePPM: 100},
+		resetConnectionFault{From: n(0), To: n(1)},
 	}
 
 	for i, a := range faults {
@@ -46,11 +46,11 @@ func TestHasherFieldWidths(t *testing.T) {
 	}{
 		{"u64", func(h *hasher) { h.u64(1) }, 8},
 		{"i64", func(h *hasher) { h.i64(-1) }, 8},
-		{"node", func(h *hasher) { h.node(3) }, 8},
+		{"node", func(h *hasher) { h.node(n(3)) }, 8 + 2}, // length prefix, "n3"
 		{"dur", func(h *hasher) { h.dur(5) }, 8},
 		{"rule", func(h *hasher) { h.rule(2) }, 8},
 		{"bool", func(h *hasher) { h.bool(true) }, 1},
-		{"nodes", func(h *hasher) { h.nodes([]int{1, 2}) }, 8 + 8 + 8}, // length prefix
+		{"nodes", func(h *hasher) { h.nodes(ids(1, 2)) }, 8 + 10 + 10}, // length prefix
 	}
 
 	for _, tc := range cases {

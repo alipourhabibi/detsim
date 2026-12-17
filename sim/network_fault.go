@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"slices"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 var (
@@ -16,11 +18,11 @@ var (
 )
 
 type partitionFault struct {
-	A []int
-	B []int
+	A []sys.Addr
+	B []sys.Addr
 }
 
-func NewPartitionFault(a, b []int) Fault {
+func NewPartitionFault(a, b []sys.Addr) Fault {
 	sa := slices.Sorted(slices.Values(a))
 	sb := slices.Sorted(slices.Values(b))
 	if len(sa) > 0 && len(sb) > 0 && sa[0] > sb[0] {
@@ -31,7 +33,7 @@ func NewPartitionFault(a, b []int) Fault {
 
 func (f partitionFault) Apply(s *Sim) {
 	id := s.network.partition(f.A, f.B)
-	s.trace.Note(EnPartition, s.now, -1,
+	s.trace.Note(EnPartition, s.now, "",
 		fmt.Sprintf("partition %v|%v rule=%d", f.A, f.B, id), s.current)
 }
 
@@ -51,17 +53,17 @@ func (f partitionFault) String() string {
 }
 
 type isolateFault struct {
-	Node int
+	Node sys.Addr
 }
 
-func NewIsolateFault(node int) Fault {
+func NewIsolateFault(node sys.Addr) Fault {
 	return isolateFault{Node: node}
 }
 
 func (f isolateFault) Apply(s *Sim) {
 	id := s.network.isolate(f.Node)
 	s.trace.Note(EnPartition, s.now, f.Node,
-		fmt.Sprintf("isolate %d rule=%d", f.Node, id), s.current)
+		fmt.Sprintf("isolate %s rule=%d", f.Node, id), s.current)
 }
 
 func (f isolateFault) HashInto(w io.Writer) {
@@ -70,7 +72,7 @@ func (f isolateFault) HashInto(w io.Writer) {
 }
 
 func (f isolateFault) String() string {
-	return fmt.Sprintf("isolate %d", f.Node)
+	return fmt.Sprintf("isolate %s", f.Node)
 }
 
 func (f isolateFault) Equal(other any) bool {
@@ -110,11 +112,11 @@ func (f healFault) String() string {
 }
 
 type lossLinkFault struct {
-	From, To int
+	From, To sys.Addr
 	DropPPM  uint32
 }
 
-func NewDropLinkFault(from, to int, dropPPM uint32) Fault {
+func NewDropLinkFault(from, to sys.Addr, dropPPM uint32) Fault {
 	return lossLinkFault{From: from, To: to, DropPPM: dropPPM}
 }
 
@@ -130,7 +132,7 @@ func (f lossLinkFault) HashInto(w io.Writer) {
 }
 
 func (f lossLinkFault) String() string {
-	return fmt.Sprintf("drop %d->%d %.4f%%", f.From, f.To, float64(f.DropPPM)/10000)
+	return fmt.Sprintf("drop %s -> %s %.4f%%", f.From, f.To, float64(f.DropPPM)/10000)
 }
 
 func (f lossLinkFault) Equal(other any) bool {
@@ -139,11 +141,11 @@ func (f lossLinkFault) Equal(other any) bool {
 }
 
 type duplicateLinkFault struct {
-	From, To     int
+	From, To     sys.Addr
 	DuplicatePPM uint32
 }
 
-func NewDuplicateLinkFault(from, to int, duplicatePPM uint32) Fault {
+func NewDuplicateLinkFault(from, to sys.Addr, duplicatePPM uint32) Fault {
 	return duplicateLinkFault{From: from, To: to, DuplicatePPM: duplicatePPM}
 }
 
@@ -159,7 +161,7 @@ func (f duplicateLinkFault) HashInto(w io.Writer) {
 }
 
 func (f duplicateLinkFault) String() string {
-	return fmt.Sprintf("duplicate %d->%d %.4f%%", f.From, f.To, float64(f.DuplicatePPM)/10000)
+	return fmt.Sprintf("duplicate %s -> %s %.4f%%", f.From, f.To, float64(f.DuplicatePPM)/10000)
 }
 
 func (f duplicateLinkFault) Equal(other any) bool {
@@ -168,11 +170,11 @@ func (f duplicateLinkFault) Equal(other any) bool {
 }
 
 type resetConnectionFault struct {
-	From int
-	To   int
+	From sys.Addr
+	To   sys.Addr
 }
 
-func NewResetConnectionFault(from, to int) Fault {
+func NewResetConnectionFault(from, to sys.Addr) Fault {
 	return resetConnectionFault{From: from, To: to}
 }
 
@@ -187,7 +189,7 @@ func (f resetConnectionFault) HashInto(w io.Writer) {
 }
 
 func (f resetConnectionFault) String() string {
-	return fmt.Sprintf("reset connection %d->%d", f.From, f.To)
+	return fmt.Sprintf("reset connection %s -> %s", f.From, f.To)
 }
 
 func (f resetConnectionFault) Equal(other any) bool {
@@ -196,11 +198,11 @@ func (f resetConnectionFault) Equal(other any) bool {
 }
 
 // blockLinkFault stops traffic one way, from -> to.
-type blockLinkFault struct{ From, To int }
+type blockLinkFault struct{ From, To sys.Addr }
 
 func (f blockLinkFault) Apply(s *Sim) {
-	id := s.network.blockDirection([]int{f.From}, []int{f.To})
-	s.trace.Note(EnFault, s.now, -1, fmt.Sprintf("block %d->%d rule=%d", f.From, f.To, id), s.current)
+	id := s.network.blockDirection([]sys.Addr{f.From}, []sys.Addr{f.To})
+	s.trace.Note(EnFault, s.now, "", fmt.Sprintf("block %s -> %s rule=%d", f.From, f.To, id), s.current)
 }
 
 func (f blockLinkFault) HashInto(w io.Writer) {
@@ -210,7 +212,7 @@ func (f blockLinkFault) HashInto(w io.Writer) {
 }
 
 func (f blockLinkFault) String() string {
-	return fmt.Sprintf("block(%d->%d)", f.From, f.To)
+	return fmt.Sprintf("block %s -> %s", f.From, f.To)
 }
 
 func (f blockLinkFault) Equal(other any) bool {

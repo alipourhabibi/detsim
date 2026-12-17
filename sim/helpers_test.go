@@ -3,6 +3,9 @@ package sim
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"github.com/alipourhabibi/detsim/sys"
+	"slices"
 	"testing"
 )
 
@@ -25,7 +28,7 @@ func testConfig(seed uint64) Config {
 	}
 }
 
-func noop(int) Handler { return NoOpHandler{} }
+func noop(sys.Addr) sys.Program { return noopProgram{} }
 
 // stable returns a factory that hands back the SAME handler instance for a
 // given id on every build, including across restarts.
@@ -34,8 +37,8 @@ func noop(int) Handler { return NoOpHandler{} }
 // which is the whole point of the durable/volatile split. Reusing the instance
 // is how a test observes what happened across a restart boundary, so these
 // handlers must only accumulate observations, never protocol state.
-func stable[T Handler](made map[int]T, mk func(id int) T) NodeFactory {
-	return func(id int) Handler {
+func stable[T sys.Program](made map[sys.Addr]T, mk func(id sys.Addr) T) NodeFactory {
+	return func(id sys.Addr) sys.Program {
 		h, ok := made[id]
 		if !ok {
 			h = mk(id)
@@ -77,25 +80,62 @@ func wantPanic(t *testing.T, what string) func() {
 // effectHandler runs whatever you give it. For tests about what a callback
 // emits, where the protocol does not matter.
 type effectHandler struct {
-	onRestart func(*Ctx)
-	onTimer   func(*Ctx, string)
-	onMessage func(*Ctx, int, []byte)
+	onRestart func(sys.Ctx)
+	onTimer   func(sys.Ctx, string)
+	onMessage func(sys.Ctx, sys.Addr, []byte)
 }
 
-func (h effectHandler) OnRestart(c *Ctx) {
+func (h effectHandler) OnStart(c sys.Ctx) {
 	if h.onRestart != nil {
 		h.onRestart(c)
 	}
 }
 
-func (h effectHandler) OnTimer(c *Ctx, name string) {
+func (h effectHandler) OnTimer(c sys.Ctx, name string) {
 	if h.onTimer != nil {
 		h.onTimer(c, name)
 	}
 }
 
-func (h effectHandler) OnMessage(c *Ctx, from int, m []byte) {
+func (h effectHandler) OnMessage(c sys.Ctx, from sys.Addr, m []byte) {
 	if h.onMessage != nil {
 		h.onMessage(c, from, m)
 	}
+}
+
+func (effectHandler) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+// n is the address of the machine that was node i before the new design.
+func n(i int) sys.Addr {
+	return sys.Addr(fmt.Sprintf("n%d", i))
+}
+
+// ids gives the addresses n(i) for each i.
+func ids(is ...int) []sys.Addr {
+	out := make([]sys.Addr, len(is))
+	for k, i := range is {
+		out[k] = n(i)
+	}
+	return out
+}
+
+// noopProgram does nothing.
+type noopProgram struct{}
+
+func (noopProgram) OnStart(sys.Ctx)                         {}
+func (noopProgram) OnMessage(sys.Ctx, sys.Addr, []byte)     {}
+func (noopProgram) OnTimer(sys.Ctx, string)                 {}
+func (noopProgram) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+// other is the peer of id in a two-machine run of n(0) and n(1).
+func other(id sys.Addr) sys.Addr {
+	if id == n(0) {
+		return n(1)
+	}
+	return n(0)
+}
+
+// next is the machine after id in testNodes, wrapping around.
+func next(id sys.Addr) sys.Addr {
+	return testNodes[(slices.Index(testNodes, id)+1)%len(testNodes)]
 }

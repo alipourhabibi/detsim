@@ -2,7 +2,12 @@ package sim
 
 import (
 	"fmt"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
+
+// nodeIdx is a machine's dense index into the link matrix.
+type nodeIdx int
 
 /*
 1. Delay
@@ -101,14 +106,14 @@ type RuleID uint64
 // Each rule has an ID so it can be removed individually
 type rule struct {
 	id    RuleID
-	pred  func(from, to int, at Time) bool
+	pred  func(from, to sys.Addr, at Time) bool
 	block bool
 }
 
 type Network struct {
 	links [][]link // indexed by node index
-	index map[int]nodeIdx
-	order []int // sorted node ids
+	index map[sys.Addr]nodeIdx
+	order []sys.Addr // machines in boot order
 
 	rules  []rule
 	nextID RuleID
@@ -131,8 +136,8 @@ func (n NetworkConfig) String() string {
 // Creates a new network struct with all links to default values
 func newNetwork(
 	config NetworkConfig,
-	order []int,
-	index map[int]nodeIdx,
+	order []sys.Addr,
+	index map[sys.Addr]nodeIdx,
 ) *Network {
 	links := make([][]link, len(order))
 	d := config.Delay.build()
@@ -157,16 +162,16 @@ func newNetwork(
 	}
 }
 
-func (n *Network) idx(id int) nodeIdx {
+func (n *Network) idx(id sys.Addr) nodeIdx {
 	i, ok := n.index[id]
 	if !ok {
-		panic(fmt.Sprintf("sim: unknown node %d", id))
+		panic(fmt.Sprintf("sim: unknown machine %s", id))
 	}
 	return i
 }
 
 // creates a lookup table for existence of given ids in whole sim ids
-func (n *Network) nodeSet(ids []int) []bool {
+func (n *Network) nodeSet(ids []sys.Addr) []bool {
 	lookup := make([]bool, len(n.order))
 	for _, id := range ids {
 		lookup[n.idx(id)] = true
@@ -174,14 +179,14 @@ func (n *Network) nodeSet(ids []int) []bool {
 	return lookup
 }
 
-func (n *Network) link(from, to int) *link {
+func (n *Network) link(from, to sys.Addr) *link {
 	fromIndex, ok := n.index[from]
 	if !ok {
-		panic(fmt.Sprintf("sim: no link for %d", from))
+		panic(fmt.Sprintf("sim: no link for %s", from))
 	}
 	toIndex, ok := n.index[to]
 	if !ok {
-		panic(fmt.Sprintf("sim: no link for %d", to))
+		panic(fmt.Sprintf("sim: no link for %s", to))
 	}
 	return &n.links[fromIndex][toIndex]
 }
@@ -191,7 +196,7 @@ func (n *Network) link(from, to int) *link {
 // let you writing an allow rule that punches a hole through a block
 // a bridge node reaching both sides of a partition,
 // which is the topology that produces the nastiest split-brain cases
-func (n *Network) reachable(from, to int, at Time) bool {
+func (n *Network) reachable(from, to sys.Addr, at Time) bool {
 	ok := true
 	for _, r := range n.rules {
 		if r.pred(from, to, at) {
@@ -201,7 +206,7 @@ func (n *Network) reachable(from, to int, at Time) bool {
 	return ok
 }
 
-func (n *Network) addRule(pred func(from, to int, at Time) bool, block bool) RuleID {
+func (n *Network) addRule(pred func(from, to sys.Addr, at Time) bool, block bool) RuleID {
 	id := n.nextID
 	n.nextID++
 	n.rules = append(n.rules, rule{
@@ -221,31 +226,31 @@ func (n *Network) removeRule(id RuleID) {
 	}
 }
 
-func (n *Network) partition(a, b []int) RuleID {
+func (n *Network) partition(a, b []sys.Addr) RuleID {
 	setA := n.nodeSet(a)
 	setB := n.nodeSet(b)
 	for i := range setA {
 		if setA[i] && setB[i] {
-			panic(fmt.Sprintf("sim: partition: node %d on both sides", n.order[i]))
+			panic(fmt.Sprintf("sim: partition: machine %s on both sides", n.order[i]))
 		}
 	}
-	return n.addRule(func(from, to int, at Time) bool {
+	return n.addRule(func(from, to sys.Addr, at Time) bool {
 		f, t := n.idx(from), n.idx(to)
 		return (setA[f] && setB[t]) || (setA[t] && setB[f])
 	}, true)
 }
 
-func (n *Network) blockDirection(src, dst []int) RuleID {
+func (n *Network) blockDirection(src, dst []sys.Addr) RuleID {
 	out := n.nodeSet(src)
 	in := n.nodeSet(dst)
-	return n.addRule(func(from, to int, at Time) bool {
+	return n.addRule(func(from, to sys.Addr, at Time) bool {
 		return out[n.idx(from)] && in[n.idx(to)]
 	}, true)
 }
 
-func (n *Network) isolate(node int) RuleID {
+func (n *Network) isolate(node sys.Addr) RuleID {
 	i := n.idx(node)
-	return n.addRule(func(from, to int, _ Time) bool {
+	return n.addRule(func(from, to sys.Addr, _ Time) bool {
 		return n.idx(from) == i || n.idx(to) == i
 	}, true)
 }
@@ -286,23 +291,23 @@ func (n *Network) perfectify() {
 
 // resetConnection models a TCP reset. A connection carries both directions,
 // so both links lose everything in flight and restart FIFO ordering from here.
-func (n *Network) resetConnection(a, b int) {
+func (n *Network) resetConnection(a, b sys.Addr) {
 	for _, l := range []*link{n.link(a, b), n.link(b, a)} {
 		l.epoch++
 		l.lastArrival = 0
 	}
 }
 
-func (n *Network) setLoss(from, to int, ppm uint32) {
+func (n *Network) setLoss(from, to sys.Addr, ppm uint32) {
 	l := n.link(from, to)
 	l.lossPPM = ppm
 }
 
-func (n *Network) setDup(from, to int, ppm uint32) {
+func (n *Network) setDup(from, to sys.Addr, ppm uint32) {
 	l := n.link(from, to)
 	l.dupPPM = ppm
 }
 
-func (n *Network) setReordering(from, to int, on bool) {
+func (n *Network) setReordering(from, to sys.Addr, on bool) {
 	n.link(from, to).reordering = on
 }

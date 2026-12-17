@@ -1,49 +1,53 @@
 package sim
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
+)
 
 type cancelThenSet struct {
 	fires int
 }
 
-func (n *cancelThenSet) OnRestart(ctx *Ctx) {
+func (n *cancelThenSet) OnStart(ctx sys.Ctx) {
 	ctx.SetTimer("t", 10)
 }
 
-func (n *cancelThenSet) OnTimer(ctx *Ctx, name string) {
+func (n *cancelThenSet) OnTimer(ctx sys.Ctx, name string) {
 	n.fires++
 	ctx.CancelTimer(name)
 	ctx.SetTimer(name, 10) // the set comes after, so it wins
 }
 
-func (n *cancelThenSet) OnMessage(*Ctx, int, []byte) {}
+func (n *cancelThenSet) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 func TestCancelThenSetLeavesTimerArmed(t *testing.T) {
-	made := map[int]*cancelThenSet{}
-	s := New(testConfig(1), []int{0},
-		stable(made, func(int) *cancelThenSet { return &cancelThenSet{} }))
+	made := map[sys.Addr]*cancelThenSet{}
+	s := New(testConfig(1), ids(0),
+		stable(made, func(sys.Addr) *cancelThenSet { return &cancelThenSet{} }))
 	s.Start()
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
 	}
 
-	if made[0].fires < 5 {
+	if made[n(0)].fires < 5 {
 		t.Fatalf("timer fired %d times in 100ms at 10ms intervals; the re-arm "+
-			"was cancelled", made[0].fires)
+			"was cancelled", made[n(0)].fires)
 	}
 }
 
 func TestCancelAfterSetInTheSameTurn(t *testing.T) {
 	fired := 0
 
-	s := New(testConfig(1), []int{0},
-		func(id int) Handler {
+	s := New(testConfig(1), ids(0),
+		func(id sys.Addr) sys.Program {
 			return effectHandler{
-				onRestart: func(c *Ctx) {
+				onRestart: func(c sys.Ctx) {
 					c.SetTimer("t", 10)
 					c.CancelTimer("t")
 				},
-				onTimer: func(c *Ctx, name string) { fired++ },
+				onTimer: func(c sys.Ctx, name string) { fired++ },
 			}
 		})
 	s.Start()
@@ -58,26 +62,26 @@ func TestCancelAfterSetInTheSameTurn(t *testing.T) {
 }
 
 type orderedEffects struct {
-	peer      int
+	peer      sys.Addr
 	sendFirst bool
 }
 
-func (n *orderedEffects) OnRestart(ctx *Ctx) {
+func (n *orderedEffects) OnStart(ctx sys.Ctx) {
 	ctx.SetTimer("go", 10)
 }
 
-func (n *orderedEffects) OnTimer(ctx *Ctx, _ string) {
+func (n *orderedEffects) OnTimer(ctx sys.Ctx, _ string) {
 	if n.sendFirst {
 		ctx.Send(n.peer, msg(1))
 	}
-	ctx.Put("vote", []byte("3"))
-	ctx.Sync()
+	ctx.Volume("data").Put("vote", []byte("3"))
+	ctx.Volume("data").Sync()
 	if !n.sendFirst {
 		ctx.Send(n.peer, msg(1))
 	}
 }
 
-func (n *orderedEffects) OnMessage(*Ctx, int, []byte) {}
+func (n *orderedEffects) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 func TestEffectsApplyInEmissionOrder(t *testing.T) {
 	cases := []struct {
@@ -90,12 +94,12 @@ func TestEffectsApplyInEmissionOrder(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := New(testConfig(1), []int{0, 1},
-				func(id int) Handler {
-					if id == 0 {
-						return &orderedEffects{peer: 1, sendFirst: tc.sendFirst}
+			s := New(testConfig(1), ids(0, 1),
+				func(id sys.Addr) sys.Program {
+					if id == n(0) {
+						return &orderedEffects{peer: n(1), sendFirst: tc.sendFirst}
 					}
-					return NoOpHandler{}
+					return noopProgram{}
 				})
 			s.Start()
 			if err := s.RunUntil(100); err != nil {
@@ -129,24 +133,24 @@ type bufferReuser struct {
 	buf []byte
 }
 
-func (n *bufferReuser) OnRestart(ctx *Ctx) {
+func (n *bufferReuser) OnStart(ctx sys.Ctx) {
 	n.buf = []byte("first")
-	ctx.Put("k", n.buf)
-	ctx.Sync()
+	ctx.Volume("data").Put("k", n.buf)
+	ctx.Volume("data").Sync()
 	copy(n.buf, "XXXXX") // caller mutates its buffer after handing it over
 }
 
-func (n *bufferReuser) OnMessage(*Ctx, int, []byte) {}
-func (n *bufferReuser) OnTimer(*Ctx, string)        {}
+func (n *bufferReuser) OnMessage(sys.Ctx, sys.Addr, []byte) {}
+func (n *bufferReuser) OnTimer(sys.Ctx, string)             {}
 
 // Put clones. A handler reusing a buffer would otherwise corrupt an earlier
 // write, and that corruption would be schedule-dependent.
 func TestPutClonesValue(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1},
-		func(int) Handler { return &bufferReuser{} })
+	s := New(testConfig(1), ids(0, 1),
+		func(sys.Addr) sys.Program { return &bufferReuser{} })
 	s.Start()
 
-	v, ok := s.Get(0, "k")
+	v, ok := s.Get(n(0), "k")
 	if !ok {
 		t.Fatal("nothing stored")
 	}
@@ -155,3 +159,9 @@ func TestPutClonesValue(t *testing.T) {
 			"buffer", v)
 	}
 }
+
+func (*cancelThenSet) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (*orderedEffects) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (*bufferReuser) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 // A history is what the clients saw: every operation they started, when they
@@ -49,7 +51,7 @@ func (o Outcome) String() string {
 // Op is one client operation.
 type Op struct {
 	ID   uint64 // counts up over the whole run, across all clients
-	Node int
+	Node sys.Addr
 	Kind string // your name for it: "acquire", "read", "write"
 	Key  uint64 // whatever you match replies by: an attempt or request number
 
@@ -62,10 +64,10 @@ type Op struct {
 
 func (o Op) String() string {
 	if o.Outcome == Ok {
-		return fmt.Sprintf("op%-4d c%d %-10s key=%-4d %d..%d ok",
+		return fmt.Sprintf("op%-4d %-4s %-10s key=%-4d %d..%d ok",
 			o.ID, o.Node, o.Kind, o.Key, o.Invoked, o.Returned)
 	}
-	return fmt.Sprintf("op%-4d c%d %-10s key=%-4d %d..? %s",
+	return fmt.Sprintf("op%-4d %-4s %-10s key=%-4d %d..? %s",
 		o.ID, o.Node, o.Kind, o.Key, o.Invoked, o.Outcome)
 }
 
@@ -78,12 +80,12 @@ type History struct {
 }
 
 type crash struct {
-	client int
+	client sys.Addr
 	at     Time
 }
 
 type opKey struct {
-	client int
+	client sys.Addr
 	key    uint64
 }
 
@@ -100,7 +102,7 @@ func newHistory() *History {
 // Reusing a key that is still open abandons the old one first. That is almost
 // always what you want: a client that reuses a request number has given up on
 // the first.
-func (h *History) Invoke(at Time, node int, kind string, key uint64) {
+func (h *History) Invoke(at Time, node sys.Addr, kind string, key uint64) {
 	if _, dup := h.open[opKey{node, key}]; dup {
 		h.Abandon(node, key)
 	}
@@ -119,7 +121,7 @@ func (h *History) Invoke(at Time, node int, kind string, key uint64) {
 
 // InvokeValue is Invoke with an argument attached, for checkers that need to
 // know what was written or read.
-func (h *History) InvokeValue(at Time, client int, kind string, key uint64, v any) {
+func (h *History) InvokeValue(at Time, client sys.Addr, kind string, key uint64, v any) {
 	h.Invoke(at, client, kind, key)
 	h.ops[len(h.ops)-1].Value = v
 }
@@ -129,7 +131,7 @@ func (h *History) InvokeValue(at Time, client int, kind string, key uint64, v an
 // A reply with no matching open operation is ignored. That happens when an
 // answer to an abandoned request finally turns up, and a protocol with a
 // fencing check throws those away too.
-func (h *History) Complete(at Time, client int, key uint64) {
+func (h *History) Complete(at Time, client sys.Addr, key uint64) {
 	i, ok := h.open[opKey{client, key}]
 	if !ok {
 		return
@@ -140,7 +142,7 @@ func (h *History) Complete(at Time, client int, key uint64) {
 }
 
 // CompleteValue is Complete with a result attached.
-func (h *History) CompleteValue(at Time, client int, key uint64, v any) {
+func (h *History) CompleteValue(at Time, client sys.Addr, key uint64, v any) {
 	i, ok := h.open[opKey{client, key}]
 	if !ok {
 		return
@@ -153,7 +155,7 @@ func (h *History) CompleteValue(at Time, client int, key uint64, v any) {
 //
 // The operation becomes Unknown, not failed. The server may have done it. The
 // client will never find out.
-func (h *History) Abandon(client int, key uint64) {
+func (h *History) Abandon(client sys.Addr, key uint64) {
 	i, ok := h.open[opKey{client, key}]
 	if !ok {
 		return
@@ -168,7 +170,7 @@ func (h *History) Abandon(client int, key uint64) {
 // The sim calls this when a node crashes. The client's memory is gone, so it
 // can never match a reply again, and anything it was waiting for is now
 // unknowable
-func (h *History) abandonClient(client int, at Time) {
+func (h *History) abandonClient(client sys.Addr, at Time) {
 	h.crashes = append(h.crashes, crash{client, at})
 	for k, i := range h.open {
 		if k.client == client {
@@ -227,7 +229,7 @@ func (h *History) String() string {
 // The history does not know what your operations mean. You tell it which kind
 // opens a span and which kind closes it. The rest works for any protocol.
 type Span struct {
-	Client int
+	Client sys.Addr
 	From   Time
 	To     Time // when it ended, or the end of the run
 	Op     Op   // the operation that opened it

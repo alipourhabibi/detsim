@@ -150,7 +150,7 @@ func TestShrinkRemovesBuggifyPoints(t *testing.T) {
 	}
 
 	p := &Plan{
-		Faults:  []Scheduled{{100, NewPauseFault(0, 10)}},
+		Faults:  []Scheduled{{100, NewPauseFault(n(0), 10)}},
 		Buggify: []string{"a/one", "a/two", "b/three", "b/four"},
 	}
 
@@ -179,15 +179,15 @@ func TestPlanCloneCopiesBuggify(t *testing.T) {
 // Not a coin flip each time. The node has to live with the same bad thing over
 // and over, and that is what finds bugs.
 func TestBuggifyFiresEveryVisitWhenOn(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, noop)
+	s := New(testConfig(1), ids(0, 1), noop)
 	s.setBuggify([]string{"on"})
 	s.Start()
 
 	for range 10 {
-		if !s.buggify(0, "on") {
+		if !s.buggify(n(0), "on") {
 			t.Fatal("a point that is on did not fire")
 		}
-		if s.buggify(0, "off") {
+		if s.buggify(n(0), "off") {
 			t.Fatal("a point that is off fired")
 		}
 	}

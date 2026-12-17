@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"github.com/alipourhabibi/detsim/sys"
 	"slices"
 	"testing"
 )
@@ -16,7 +17,7 @@ func testPlanConfig() PlanConfig {
 	return cfg
 }
 
-var testNodes = []int{0, 1, 2, 3, 4}
+var testNodes = ids(0, 1, 2, 3, 4)
 
 // countingRand counts how many times a stream is drawn from. The number of
 // draws must depend on the seed only, never on what is happening in the plan.
@@ -31,7 +32,7 @@ func (c *countingRand) Int64N(n int64) int64 {
 }
 
 // plan builds a plan for one seed, both streams from that seed.
-func plan(cfg PlanConfig, nodes []int, seed uint64) *Plan {
+func plan(cfg PlanConfig, nodes []sys.Addr, seed uint64) *Plan {
 	return GeneratePlan(cfg, nodes, seed, NewStream(seed, StreamFault))
 }
 
@@ -59,8 +60,8 @@ func TestGeneratePlanVariesBySeed(t *testing.T) {
 // The caller's slice is not ours to sort, and the plan must not depend on the
 // order it arrives in.
 func TestGeneratePlanIgnoresNodeOrder(t *testing.T) {
-	sorted := []int{0, 1, 2, 3, 4}
-	jumbled := []int{3, 0, 4, 1, 2}
+	sorted := ids(0, 1, 2, 3, 4)
+	jumbled := ids(3, 0, 4, 1, 2)
 
 	a := plan(testPlanConfig(), sorted, 7)
 	b := plan(testPlanConfig(), jumbled, 7)
@@ -68,7 +69,7 @@ func TestGeneratePlanIgnoresNodeOrder(t *testing.T) {
 	if a.String() != b.String() {
 		t.Fatal("node ordering changed the plan")
 	}
-	if !slices.Equal(jumbled, []int{3, 0, 4, 1, 2}) {
+	if !slices.Equal(jumbled, ids(3, 0, 4, 1, 2)) {
 		t.Fatal("GeneratePlan sorted the caller's slice in place")
 	}
 }
@@ -107,10 +108,10 @@ func TestMaxDownDefaultsToOne(t *testing.T) {
 // Same idea from the other side: excluding nodes must not change how many times
 // pickNode draws.
 func TestPickNodeDrawsOnceRegardless(t *testing.T) {
-	for _, exclude := range []map[int]bool{
+	for _, exclude := range []map[sys.Addr]bool{
 		{},
-		{0: true, 1: true},
-		{0: true, 1: true, 2: true, 3: true, 4: true}, // nothing available
+		{n(0): true, n(1): true},
+		{n(0): true, n(1): true, n(2): true, n(3): true, n(4): true}, // nothing available
 	} {
 		r := &countingRand{inner: NewStream(1, StreamFault)}
 		pickNode(r, testNodes, exclude)
@@ -139,7 +140,7 @@ func TestGeneratePlanRespectsMaxDown(t *testing.T) {
 	for seed := uint64(1); seed <= 50; seed++ {
 		p := plan(cfg, testNodes, seed)
 
-		downUntil := map[int]Time{}
+		downUntil := map[sys.Addr]Time{}
 		for _, f := range p.Faults {
 			for id, until := range downUntil {
 				if until <= f.At {
@@ -229,7 +230,7 @@ func TestSplitNodesBothSidesNonEmpty(t *testing.T) {
 
 func TestSplitNodesNeedsTwoNodes(t *testing.T) {
 	r := NewStream(1, StreamFault)
-	if _, _, ok := splitNodes(r, []int{0}); ok {
+	if _, _, ok := splitNodes(r, ids(0)); ok {
 		t.Fatal("splitNodes succeeded on a single node")
 	}
 }
@@ -242,14 +243,14 @@ func TestPickPairIsDistinct(t *testing.T) {
 			t.Fatal("pickPair failed on a 5-node cluster")
 		}
 		if from == to {
-			t.Fatalf("pickPair returned %d twice", from)
+			t.Fatalf("pickPair returned %s twice", from)
 		}
 	}
 }
 
 func TestPickNodeRespectsExclusion(t *testing.T) {
 	r := NewStream(1, StreamFault)
-	exclude := map[int]bool{0: true, 2: true, 4: true}
+	exclude := map[sys.Addr]bool{n(0): true, n(2): true, n(4): true}
 
 	for range 500 {
 		id, ok := pickNode(r, testNodes, exclude)
@@ -257,14 +258,14 @@ func TestPickNodeRespectsExclusion(t *testing.T) {
 			t.Fatal("pickNode found nothing with two nodes available")
 		}
 		if exclude[id] {
-			t.Fatalf("pickNode returned excluded node %d", id)
+			t.Fatalf("pickNode returned excluded node %s", id)
 		}
 	}
 }
 
 func TestPickNodeReportsWhenEmpty(t *testing.T) {
 	r := NewStream(1, StreamFault)
-	all := map[int]bool{}
+	all := map[sys.Addr]bool{}
 	for _, id := range testNodes {
 		all[id] = true
 	}
@@ -283,7 +284,7 @@ func TestShuffledIsAPermutation(t *testing.T) {
 			t.Fatalf("shuffle is not a permutation: %v", out)
 		}
 	}
-	if !slices.Equal(testNodes, []int{0, 1, 2, 3, 4}) {
+	if !slices.Equal(testNodes, ids(0, 1, 2, 3, 4)) {
 		t.Fatal("shuffled mutated its input")
 	}
 }
@@ -306,8 +307,8 @@ func TestPlanReplayIsStable(t *testing.T) {
 
 	run := func() uint64 {
 		s := New(testConfig(31), testNodes,
-			func(id int) Handler {
-				return &pingOnTimer{peer: (id + 1) % len(testNodes)}
+			func(id sys.Addr) sys.Program {
+				return &pingOnTimer{peer: next(id)}
 			})
 		s.StartWith(p)
 		if err := s.RunUntil(10_000); err != nil {

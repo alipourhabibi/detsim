@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"github.com/alipourhabibi/detsim/sys"
 	"slices"
 	"testing"
 )
@@ -10,24 +11,24 @@ type timerOrder struct {
 	arm   []string
 }
 
-func (n *timerOrder) OnRestart(ctx *Ctx) {
+func (n *timerOrder) OnStart(ctx sys.Ctx) {
 	for _, name := range n.arm {
 		ctx.SetTimer(name, 10) // all three land on the same instant
 	}
 }
 
-func (n *timerOrder) OnTimer(_ *Ctx, name string) {
+func (n *timerOrder) OnTimer(_ sys.Ctx, name string) {
 	n.names = append(n.names, name)
 }
 
-func (n *timerOrder) OnMessage(*Ctx, int, []byte) {}
+func (n *timerOrder) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 // Two events at the same instant must pop in Seq order, always. If this ever
 // depends on heap internals, every run becomes irreproducible.
 func TestSameInstantResolvesBySeq(t *testing.T) {
-	made := map[int]*timerOrder{}
-	s := New(testConfig(1), []int{0},
-		stable(made, func(int) *timerOrder {
+	made := map[sys.Addr]*timerOrder{}
+	s := New(testConfig(1), ids(0),
+		stable(made, func(sys.Addr) *timerOrder {
 			return &timerOrder{arm: []string{"a", "b", "c"}}
 		}))
 	s.Start()
@@ -36,7 +37,7 @@ func TestSameInstantResolvesBySeq(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := made[0].names
+	got := made[n(0)].names
 	want := []string{"a", "b", "c"}
 	if !slices.Equal(got, want) {
 
@@ -45,7 +46,7 @@ func TestSameInstantResolvesBySeq(t *testing.T) {
 
 // push panics rather than silently scheduling in the past.
 func TestScheduleInThePastPanics(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, noop)
+	s := New(testConfig(1), ids(0, 1), noop)
 	s.Start()
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
@@ -56,28 +57,28 @@ func TestScheduleInThePastPanics(t *testing.T) {
 			t.Fatal("scheduling before now did not panic")
 		}
 	}()
-	s.push(Event{At: 50, Kind: EvTimer, Target: 0})
+	s.push(Event{At: 50, Kind: EvTimer, Target: n(0)})
 }
 
 type parentProbe struct {
-	peer int
+	peer sys.Addr
 }
 
-func (n *parentProbe) OnRestart(ctx *Ctx) {
+func (n *parentProbe) OnStart(ctx sys.Ctx) {
 	ctx.SetTimer("t", 10)
 }
 
-func (n *parentProbe) OnTimer(ctx *Ctx, _ string) {
+func (n *parentProbe) OnTimer(ctx sys.Ctx, _ string) {
 	ctx.Send(n.peer, msg(1))
 }
 
-func (n *parentProbe) OnMessage(*Ctx, int, []byte) {}
+func (n *parentProbe) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 // Event.Parent links an event to the one whose handler caused it, so a trace
 // can be read as a causal tree.
 func TestParentLinksToCausingEvent(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, func(id int) Handler {
-		return &parentProbe{peer: 1 - id}
+	s := New(testConfig(1), ids(0, 1), func(id sys.Addr) sys.Program {
+		return &parentProbe{peer: other(id)}
 	})
 	s.Start()
 	if err := s.RunUntil(100); err != nil {
@@ -112,8 +113,12 @@ func TestParentLinksToCausingEvent(t *testing.T) {
 		}
 		// The timer ran on the node that sent the message.
 		if parent.Target != d.Source {
-			t.Fatalf("delivery seq=%d from node %d points at a timer on node %d",
+			t.Fatalf("delivery seq=%d from node %s points at a timer on node %s",
 				d.Seq, d.Source, parent.Target)
 		}
 	}
 }
+
+func (*timerOrder) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (*parentProbe) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}

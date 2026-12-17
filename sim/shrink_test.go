@@ -1,13 +1,14 @@
 package sim
 
 import (
+	"github.com/alipourhabibi/detsim/sys"
 	"testing"
 )
 
 // builds a pred function that fails on given nodes
-func failsIfContains(nodes ...int) func(*Plan) bool {
+func failsIfContains(nodes ...sys.Addr) func(*Plan) bool {
 	return func(p *Plan) bool {
-		seen := map[int]bool{}
+		seen := map[sys.Addr]bool{}
 		for _, f := range p.Faults {
 			if c, ok := f.Fault.(crashFault); ok {
 				seen[c.Node] = true
@@ -24,12 +25,12 @@ func failsIfContains(nodes ...int) func(*Plan) bool {
 
 // padded builds a plan with 20 pauses that do not matter, plus one crash per
 // listed node. Shrink should end up with only the crashes.
-func padded(crashNodes ...int) *Plan {
+func padded(crashNodes ...sys.Addr) *Plan {
 	p := &Plan{}
 	at := Time(0)
 	for i := range 20 {
 		at += 100
-		p.Faults = append(p.Faults, Scheduled{at, NewPauseFault(i%5, 10)})
+		p.Faults = append(p.Faults, Scheduled{at, NewPauseFault(n(i%5), 10)})
 	}
 	for _, n := range crashNodes {
 		at += 100
@@ -39,8 +40,8 @@ func padded(crashNodes ...int) *Plan {
 }
 
 func TestShrinkPreservesFailure(t *testing.T) {
-	fails := failsIfContains(2, 3)
-	p := padded(2, 3)
+	fails := failsIfContains(n(2), n(3))
+	p := padded(n(2), n(3))
 
 	if !fails(p) {
 		t.Fatal("setup: the original plan does not fail")
@@ -53,8 +54,8 @@ func TestShrinkPreservesFailure(t *testing.T) {
 }
 
 func TestShrinkRemovesIrrelevantFaults(t *testing.T) {
-	fails := failsIfContains(2, 3)
-	p := padded(2, 3)
+	fails := failsIfContains(n(2), n(3))
+	p := padded(n(2), n(3))
 
 	got := Shrink(p, fails)
 	if got.Len() != 2 {
@@ -64,8 +65,8 @@ func TestShrinkRemovesIrrelevantFaults(t *testing.T) {
 }
 
 func TestShrinkDoesNotMutateInput(t *testing.T) {
-	fails := failsIfContains(2)
-	p := padded(2)
+	fails := failsIfContains(n(2))
+	p := padded(n(2))
 	before := p.String()
 
 	Shrink(p, fails)
@@ -76,11 +77,11 @@ func TestShrinkDoesNotMutateInput(t *testing.T) {
 }
 
 func TestShrinkOnMinimalPlanChangesNothing(t *testing.T) {
-	fails := failsIfContains(1, 2, 3)
+	fails := failsIfContains(n(1), n(2), n(3))
 	p := &Plan{Faults: []Scheduled{
-		{100, NewCrashFault(1, false, 1)},
-		{200, NewCrashFault(2, false, 1)},
-		{300, NewCrashFault(3, false, 1)},
+		{100, NewCrashFault(n(1), false, 1)},
+		{200, NewCrashFault(n(2), false, 1)},
+		{300, NewCrashFault(n(3), false, 1)},
 	}}
 	before := p.String()
 
@@ -113,9 +114,9 @@ func TestShrinkOnPassingPlanChangesNothing(t *testing.T) {
 }
 
 func TestShrinkIsDeterministic(t *testing.T) {
-	fails := failsIfContains(2, 3)
-	a := Shrink(padded(2, 3), fails)
-	b := Shrink(padded(2, 3), fails)
+	fails := failsIfContains(n(2), n(3))
+	a := Shrink(padded(n(2), n(3)), fails)
+	b := Shrink(padded(n(2), n(3)), fails)
 
 	if a.String() != b.String() {
 		t.Fatal("Shrink produced different results for the same input")
@@ -123,8 +124,8 @@ func TestShrinkIsDeterministic(t *testing.T) {
 }
 
 func TestShrinkHalvesValues(t *testing.T) {
-	fails := failsIfContains(2)
-	p := &Plan{Faults: []Scheduled{{100, NewCrashFault(2, false, 487)}}}
+	fails := failsIfContains(n(2))
+	p := &Plan{Faults: []Scheduled{{100, NewCrashFault(n(2), false, 487)}}}
 
 	got := Shrink(p, fails)
 

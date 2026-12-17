@@ -6,8 +6,9 @@ import (
 	"hash"
 	"hash/fnv"
 	"io"
-	"strconv"
 	"strings"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 // Hashable is a fault that can be hashed into the trace.
@@ -16,18 +17,11 @@ type Hashable interface {
 	Equal(other any) bool
 }
 
-// StateDigester lets a node fold its state into the run hash, so two runs with
-// an identical event sequence but divergent node state still differ.
-type StateDigester interface {
-	StateDigest(ctx *Ctx, w io.Writer)
-}
-
-// StateReporter gives a short human-readable snapshot of what a node currently
-// believes: its role, its term, who it thinks the leader is.
-// ctx is read only
-type StateReporter interface {
-	StateString(ctx *Ctx) string
-}
+// StateDigester and StateReporter are sys's.
+type (
+	StateDigester = sys.StateDigester
+	StateReporter = sys.StateReporter
+)
 
 type EntryKind uint8
 
@@ -114,8 +108,8 @@ func (e Entry) String() string {
 		node = e.Source // the sender is the one doing something
 	}
 	nodeStr := "-"
-	if node >= 0 {
-		nodeStr = strconv.Itoa(node)
+	if node != "" {
+		nodeStr = string(node)
 	}
 
 	var what string
@@ -123,12 +117,12 @@ func (e Entry) String() string {
 	case EnEvent, EnDropped, EnDeferred:
 		what = e.Event.Describe()
 	case EnSent, EnDuplicated:
-		what = fmt.Sprintf("%s -> %d", FormatData(e.Event.Data), e.Target)
+		what = fmt.Sprintf("%s -> %s", FormatData(e.Event.Data), e.Target)
 	default:
 		what = e.Reason
 	}
 
-	out := fmt.Sprintf("t=%-6d #%-4d n%-3s %-15s %s",
+	out := fmt.Sprintf("t=%-6d #%-4d %-4s %-15s %s",
 		e.At, e.Seq, nodeStr, e.Kind, what)
 
 	// Only EnDropped and EnDeferred carry a reason separate from their content.
@@ -165,7 +159,7 @@ type Trace struct {
 	// seq   uint64 // per-entry counter; distinct from Event.Seq, which several
 	// entries can share when one event drains many effects
 
-	lastState map[int]string // last reported state per node, for change detection
+	lastState map[sys.Addr]string // last reported state per node, for change detection
 }
 
 type Entry struct {
@@ -173,8 +167,8 @@ type Entry struct {
 	At     Time
 	Seq    uint64
 	Parent uint64
-	Source int
-	Target int
+	Source sys.Addr
+	Target sys.Addr
 	Reason string
 	Event  Event
 }
@@ -195,7 +189,7 @@ func NewTrace(level Level, keep int) *Trace {
 		buf:       make([]byte, 0, 64),
 		level:     level,
 		keep:      keep,
-		lastState: map[int]string{},
+		lastState: map[sys.Addr]string{},
 	}
 	if keep > 0 {
 		t.entries = make([]Entry, keep)
@@ -209,8 +203,8 @@ func (t *Trace) hashEvents(kind EntryKind, e Event, reason string) {
 	t.buf = binary.LittleEndian.AppendUint64(t.buf, uint64(e.At))
 	t.buf = binary.LittleEndian.AppendUint64(t.buf, e.Seq)
 	t.buf = append(t.buf, byte(e.Kind))
-	t.buf = binary.LittleEndian.AppendUint64(t.buf, uint64(int64(e.Target)))
-	t.buf = binary.LittleEndian.AppendUint64(t.buf, uint64(int64(e.Source)))
+	t.buf = appendString(t.buf, string(e.Target))
+	t.buf = appendString(t.buf, string(e.Source))
 	t.buf = binary.LittleEndian.AppendUint64(t.buf, e.Parent)
 	t.buf = binary.LittleEndian.AppendUint64(t.buf, e.Epoch)
 	t.buf = binary.LittleEndian.AppendUint64(t.buf, e.Token)
@@ -226,6 +220,12 @@ func (t *Trace) hashEvents(kind EntryKind, e Event, reason string) {
 	if e.Fault != nil {
 		e.Fault.HashInto(t.h)
 	}
+}
+
+// appendString appends s length-prefixed, so "ab"+"c" and "a"+"bc" differ.
+func appendString(b []byte, s string) []byte {
+	b = binary.LittleEndian.AppendUint64(b, uint64(len(s)))
+	return append(b, s...)
 }
 
 func (t *Trace) storeEntry(e Entry) {
@@ -326,7 +326,7 @@ func (t *Trace) Deferred(e Event) {
 //
 // at and parent have to be passed in: Trace doesn't know the clock, and parent
 // is what links the send back to the event whose handler emitted it.
-func (t *Trace) Sent(at Time, parent uint64, from, to int, data []byte) {
+func (t *Trace) Sent(at Time, parent uint64, from, to sys.Addr, data []byte) {
 	t.emit(EnSent, Event{
 		At:     at,
 		Parent: parent,
@@ -339,7 +339,7 @@ func (t *Trace) Sent(at Time, parent uint64, from, to int, data []byte) {
 // Note records something with no event behind it: a write, a crash, a pause.
 // seq is the Seq of the event whose handler caused it, so effects group with
 // their cause in the output.
-func (t *Trace) Note(kind EntryKind, at Time, node int, detail string, seq uint64) {
+func (t *Trace) Note(kind EntryKind, at Time, node sys.Addr, detail string, seq uint64) {
 	if t.level == TraceOff {
 		return
 	}
@@ -348,8 +348,7 @@ func (t *Trace) Note(kind EntryKind, at Time, node int, detail string, seq uint6
 		At:     at,
 		Seq:    seq,
 		Target: node,
-		Source: -1, // no peer involved
-		Reason: detail,
+		Reason: detail, // no peer involved
 	})
 }
 
@@ -358,15 +357,15 @@ func (t *Trace) Note(kind EntryKind, at Time, node int, detail string, seq uint6
 //
 // This is what catches two runs that produce an identical event sequence while
 // the nodes end up in different states.
-func (t *Trace) FoldState(id int, ctx *Ctx, d StateDigester) {
+func (t *Trace) FoldState(identity string, v sys.View, d StateDigester) {
 	if t.level < TraceHashEventsAndState {
 		return
 	}
 	t.buf = t.buf[:0]
 	t.buf = append(t.buf, 'S')
-	t.buf = binary.LittleEndian.AppendUint64(t.buf, uint64(int64(id)))
+	t.buf = appendString(t.buf, identity)
+	t.buf = d.AppendDigest(v, t.buf)
 	t.h.Write(t.buf)
-	d.StateDigest(ctx, t.h)
 }
 
 func (t *Trace) emit(kind EntryKind, e Event, reason string) {
@@ -391,8 +390,8 @@ func (t *Trace) emit(kind EntryKind, e Event, reason string) {
 //
 // This is the standard way to draw a distributed run. Reading down a column
 // gives one node's history. Reading an arrow gives a causal link.
-func (t *Trace) Lanes(w io.Writer, nodes []int) error {
-	col := make(map[int]int, len(nodes))
+func (t *Trace) Lanes(w io.Writer, nodes []sys.Addr) error {
+	col := make(map[sys.Addr]int, len(nodes))
 	for i, id := range nodes {
 		col[id] = i
 	}
@@ -401,7 +400,7 @@ func (t *Trace) Lanes(w io.Writer, nodes []int) error {
 	// header
 	fmt.Fprintf(w, "%-8s", "time")
 	for _, id := range nodes {
-		fmt.Fprintf(w, "%-*s", width, fmt.Sprintf("node %d", id))
+		fmt.Fprintf(w, "%-*s", width, string(id))
 	}
 	fmt.Fprintln(w)
 
@@ -410,7 +409,7 @@ func (t *Trace) Lanes(w io.Writer, nodes []int) error {
 		whole := "" // text for an entry with no node, like a fault
 
 		// lane gives the column of a node, or -1 for no node (faults)
-		lane := func(id int) int {
+		lane := func(id sys.Addr) int {
 			if c, ok := col[id]; ok {
 				return c
 			}
@@ -485,48 +484,48 @@ func (t *Trace) Lanes(w io.Writer, nodes []int) error {
 // the node the notes sit over.
 type MermaidOpts struct {
 	SpanTimer string
-	Anchor    int
+	Anchor    sys.Addr
 }
 
 // Only the entries that carry the story: deliveries, durability, lifecycle.
 // Retries are collapsed, because twenty identical Acquire arrows say nothing
 // that one arrow and a count does not.
-func (t *Trace) Mermaid(w io.Writer, nodes []int, opts MermaidOpts) error {
+func (t *Trace) Mermaid(w io.Writer, nodes []sys.Addr, opts MermaidOpts) error {
 	fmt.Fprintln(w, "sequenceDiagram")
 	for _, id := range nodes {
-		fmt.Fprintf(w, "  participant n%d\n", id)
+		fmt.Fprintf(w, "  participant %s\n", id)
 	}
 
 	type arrow struct {
-		from, to int
+		from, to sys.Addr
 		label    string
 	}
 	var (
 		lastAt  Time = -1
 		repeat  arrow
 		repeatN int
-		active  = map[int]bool{} // nodes with an open span
+		active  = map[sys.Addr]bool{} // nodes with an open span
 	)
 
 	// line prints one line, with a time marker first when the clock moved
 	// since the last printed line, so gaps are visible.
 	line := func(at Time, format string, args ...any) {
 		if at != lastAt {
-			fmt.Fprintf(w, "  Note over n%d: t=%d\n", opts.Anchor, at)
+			fmt.Fprintf(w, "  Note over %s: t=%d\n", opts.Anchor, at)
 			lastAt = at
 		}
 		fmt.Fprintf(w, format, args...)
 	}
 	flush := func() {
 		if repeatN > 1 {
-			fmt.Fprintf(w, "  Note over n%d: (%s x%d)\n", opts.Anchor, repeat.label, repeatN)
+			fmt.Fprintf(w, "  Note over %s: (%s x%d)\n", opts.Anchor, repeat.label, repeatN)
 		}
 		repeatN, repeat = 0, arrow{}
 	}
-	closeSpan := func(at Time, node int) {
+	closeSpan := func(at Time, node sys.Addr) {
 		if active[node] {
 			flush()
-			line(at, "  deactivate n%d\n", node)
+			line(at, "  deactivate %s\n", node)
 			delete(active, node)
 		}
 	}
@@ -552,29 +551,29 @@ func (t *Trace) Mermaid(w io.Writer, nodes []int, opts MermaidOpts) error {
 			flush()
 			repeat, repeatN = a, 1
 
-			line(e.At, "  n%d->>n%d: %s\n", a.from, a.to, a.label)
+			line(e.At, "  %s->>%s: %s\n", a.from, a.to, a.label)
 
 		case EnWrite:
 			flush()
-			line(e.At, "  Note right of n%d: write %s\n", e.Target, e.Reason)
+			line(e.At, "  Note right of %s: write %s\n", e.Target, e.Reason)
 		case EnSync:
 			flush()
-			line(e.At, "  Note right of n%d: SYNC\n", e.Target)
+			line(e.At, "  Note right of %s: SYNC\n", e.Target)
 		case EnRollback:
 			flush()
-			line(e.At, "  Note over n%d: ROLLBACK %s\n", e.Target, e.Reason)
+			line(e.At, "  Note over %s: ROLLBACK %s\n", e.Target, e.Reason)
 		case EnCrash:
 			closeSpan(e.At, e.Target) // a crash clears its timers
 			flush()
-			line(e.At, "  Note over n%d: CRASH\n", e.Target)
+			line(e.At, "  Note over %s: CRASH\n", e.Target)
 		case EnRestart:
 			flush()
-			line(e.At, "  Note over n%d: restart\n", e.Target)
+			line(e.At, "  Note over %s: restart\n", e.Target)
 		case EnTimerSet:
 			// setting it again extends the span, it doesn't open a second one
 			if opts.SpanTimer != "" && e.Reason == opts.SpanTimer && !active[e.Target] {
 				flush()
-				line(e.At, "  activate n%d\n", e.Target)
+				line(e.At, "  activate %s\n", e.Target)
 				active[e.Target] = true
 			}
 		case EnTimerCancelled:
@@ -583,7 +582,7 @@ func (t *Trace) Mermaid(w io.Writer, nodes []int, opts MermaidOpts) error {
 			}
 		case EnDelete:
 			flush()
-			line(e.At, "  Note right of n%d: delete %s\n", e.Target, e.Reason)
+			line(e.At, "  Note right of %s: delete %s\n", e.Target, e.Reason)
 		}
 	}
 	flush()
@@ -595,24 +594,23 @@ func (t *Trace) Mermaid(w io.Writer, nodes []int, opts MermaidOpts) error {
 // A crashed node has no handler and so no state to digest. Skipping it would
 // make a run where node 2 is down hash the same as one where node 2 is up with
 // empty state, so a fixed marker goes in instead.
-func (t *Trace) FoldDown(node int) {
+func (t *Trace) FoldDown(node sys.Addr) {
 	if t.level < TraceHashEventsAndState {
 		return
 	}
-	var buf [9]byte
-	buf[0] = 'D' // down
-	binary.LittleEndian.PutUint64(buf[1:], uint64(node))
-	t.h.Write(buf[:])
+	t.buf = append(t.buf[:0], 'D') // down
+	t.buf = appendString(t.buf, string(node))
+	t.h.Write(t.buf)
 }
 
 // A snapshot every event would drown the trace. What is worth reading is the
 // transition: the instant a node changed its mind.
-func (t *Trace) ReportState(at Time, seq uint64, node int, state string) {
+func (t *Trace) ReportState(at Time, seq uint64, node sys.Addr, state string) {
 	if t.level == TraceOff {
 		return
 	}
 	if t.lastState == nil {
-		t.lastState = map[int]string{}
+		t.lastState = map[sys.Addr]string{}
 	}
 	if t.lastState[node] == state {
 		return
@@ -629,7 +627,6 @@ func (t *Trace) ReportState(at Time, seq uint64, node int, state string) {
 		At:     at,
 		Seq:    seq,
 		Target: node,
-		Source: -1,
 		Reason: detail,
 	})
 }

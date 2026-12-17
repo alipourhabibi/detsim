@@ -3,7 +3,7 @@ package sim
 import (
 	"encoding/binary"
 	"errors"
-	"io"
+	"github.com/alipourhabibi/detsim/sys"
 	"testing"
 )
 
@@ -13,142 +13,142 @@ type bootRecorder struct {
 	sawOK     bool
 }
 
-func (n *bootRecorder) OnRestart(ctx *Ctx) {
+func (n *bootRecorder) OnStart(ctx sys.Ctx) {
 	n.boots++
-	v, ok := ctx.Get("k")
+	v, ok := ctx.Volume("data").Get("k")
 	n.sawOnBoot, n.sawOK = append([]byte(nil), v...), ok
-	ctx.Put("k", []byte("v1"))
-	ctx.Sync()
+	ctx.Volume("data").Put("k", []byte("v1"))
+	ctx.Volume("data").Sync()
 }
 
-func (n *bootRecorder) OnMessage(*Ctx, int, []byte) {}
-func (n *bootRecorder) OnTimer(*Ctx, string)        {}
+func (n *bootRecorder) OnMessage(sys.Ctx, sys.Addr, []byte) {}
+func (n *bootRecorder) OnTimer(sys.Ctx, string)             {}
 
 func TestStoreIsUsableFromFirstBoot(t *testing.T) {
-	made := map[int]*bootRecorder{}
-	s := New(testConfig(1), []int{0, 1},
-		stable(made, func(int) *bootRecorder { return &bootRecorder{} }))
+	made := map[sys.Addr]*bootRecorder{}
+	s := New(testConfig(1), ids(0, 1),
+		stable(made, func(sys.Addr) *bootRecorder { return &bootRecorder{} }))
 	s.Start()
 
-	v, ok := s.Get(0, "k")
+	v, ok := s.Get(n(0), "k")
 	if !ok || string(v) != "v1" {
 		t.Fatalf("first boot did not persist: got %q ok=%v", v, ok)
 	}
 }
 
 func TestDurableStateSurvivesRestart(t *testing.T) {
-	made := map[int]*bootRecorder{}
-	s := New(testConfig(1), []int{0, 1},
-		stable(made, func(int) *bootRecorder { return &bootRecorder{} }))
+	made := map[sys.Addr]*bootRecorder{}
+	s := New(testConfig(1), ids(0, 1),
+		stable(made, func(sys.Addr) *bootRecorder { return &bootRecorder{} }))
 	s.Start()
 
-	s.InjectFault(NewCrashFault(0, false, 100)) // down, back up at t=100
+	s.InjectFault(NewCrashFault(n(0), false, 100)) // down, back up at t=100
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
 
-	if got := s.Status(0); got != Healthy {
+	if got := s.Status(n(0)); got != Healthy {
 		t.Fatalf("node did not come back up: status=%v", got)
 	}
-	if made[0].boots != 2 {
+	if made[n(0)].boots != 2 {
 		t.Fatalf("OnRestart called %d times, want 2 (restart left node inert)",
-			made[0].boots)
+			made[n(0)].boots)
 	}
-	if !made[0].sawOK || string(made[0].sawOnBoot) != "v1" {
+	if !made[n(0)].sawOK || string(made[n(0)].sawOnBoot) != "v1" {
 		t.Fatalf("durable state lost across restart: got %q ok=%v",
-			made[0].sawOnBoot, made[0].sawOK)
+			made[n(0)].sawOnBoot, made[n(0)].sawOK)
 	}
 }
 
 type twoPhaseWriter struct{}
 
-func (twoPhaseWriter) OnRestart(ctx *Ctx) {
-	ctx.Put("synced", []byte("a"))
-	ctx.Sync()
+func (twoPhaseWriter) OnStart(ctx sys.Ctx) {
+	ctx.Volume("data").Put("synced", []byte("a"))
+	ctx.Volume("data").Sync()
 	ctx.SetTimer("t", 10)
 }
 
-func (twoPhaseWriter) OnTimer(ctx *Ctx, _ string) {
-	ctx.Put("dirty", []byte("b")) // never synced
+func (twoPhaseWriter) OnTimer(ctx sys.Ctx, _ string) {
+	ctx.Volume("data").Put("dirty", []byte("b")) // never synced
 }
 
-func (twoPhaseWriter) OnMessage(*Ctx, int, []byte) {}
+func (twoPhaseWriter) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 func TestCrashLosesUnsyncedWrites(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1},
-		func(int) Handler { return twoPhaseWriter{} })
+	s := New(testConfig(1), ids(0, 1),
+		func(sys.Addr) sys.Program { return twoPhaseWriter{} })
 	s.Start()
 
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.Get(0, "dirty"); !ok {
+	if _, ok := s.Get(n(0), "dirty"); !ok {
 		t.Fatal("setup: unsynced write never landed")
 	}
 
-	s.InjectFault(NewCrashFault(0, false, 0)) // stays down
+	s.InjectFault(NewCrashFault(n(0), false, 0)) // stays down
 	if err := s.RunUntil(30); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, ok := s.Get(0, "synced"); !ok {
+	if _, ok := s.Get(n(0), "synced"); !ok {
 		t.Error("synced write did not survive the crash")
 	}
-	if v, ok := s.Get(0, "dirty"); ok {
+	if v, ok := s.Get(n(0), "dirty"); ok {
 		t.Errorf("unsynced write survived the crash: %q", v)
 	}
 }
 
 func TestWipeDiskLosesEverything(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1},
-		func(int) Handler { return twoPhaseWriter{} })
+	s := New(testConfig(1), ids(0, 1),
+		func(sys.Addr) sys.Program { return twoPhaseWriter{} })
 	s.Start()
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
 	}
 
-	s.InjectFault(NewCrashFault(0, true, 0)) // WipeDisk
+	s.InjectFault(NewCrashFault(n(0), true, 0)) // WipeDisk
 	if err := s.RunUntil(30); err != nil {
 		t.Fatal(err)
 	}
 
-	if keys := s.Keys(0); len(keys) != 0 {
+	if keys := s.Keys(n(0)); len(keys) != 0 {
 		t.Fatalf("disk not wiped, keys remain: %v", keys)
 	}
 }
 
 func TestPauseResumesAutomatically(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, noop)
+	s := New(testConfig(1), ids(0, 1), noop)
 	s.Start()
 
-	s.InjectFault(NewPauseFault(0, 100))
+	s.InjectFault(NewPauseFault(n(0), 100))
 	if err := s.Step(1); err != nil { // apply the pause
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Paused {
+	if got := s.Status(n(0)); got != Paused {
 		t.Fatalf("status after pause = %v, want Paused", got)
 	}
 
 	if err := s.RunUntil(99); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Paused {
+	if got := s.Status(n(0)); got != Paused {
 		t.Fatalf("status at t=99 = %v, want Paused (resumed early)", got)
 	}
 
 	if err := s.RunUntil(101); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Healthy {
+	if got := s.Status(n(0)); got != Healthy {
 		t.Fatalf("status at t=101 = %v, want Healthy (pause never resumed)", got)
 	}
 }
 
 func TestStaleResumeDoesNotCancelLaterPause(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, noop)
+	s := New(testConfig(1), ids(0, 1), noop)
 	s.Start()
 
-	s.InjectFault(NewPauseFault(0, 100)) // token 1, resume scheduled for t=100
+	s.InjectFault(NewPauseFault(n(0), 100)) // token 1, resume scheduled for t=100
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
@@ -156,15 +156,15 @@ func TestStaleResumeDoesNotCancelLaterPause(t *testing.T) {
 	if err := s.RunUntil(50); err != nil {
 		t.Fatal(err)
 	}
-	s.InjectFault(NewResumeFault(0)) // unconditional; token 1 now spent
+	s.InjectFault(NewResumeFault(n(0))) // unconditional; token 1 now spent
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Healthy {
+	if got := s.Status(n(0)); got != Healthy {
 		t.Fatalf("manual resume failed: status=%v", got)
 	}
 
-	s.InjectFault(NewPauseFault(0, 500)) // token 2, resume for t=550
+	s.InjectFault(NewPauseFault(n(0), 500)) // token 2, resume for t=550
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
@@ -173,80 +173,78 @@ func TestStaleResumeDoesNotCancelLaterPause(t *testing.T) {
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Paused {
+	if got := s.Status(n(0)); got != Paused {
 		t.Fatalf("status at t=200 = %v, want Paused (stale resume un-paused a "+
 			"later pause)", got)
 	}
 }
 
 type pingOnTimer struct {
-	peer     int
+	peer     sys.Addr
 	received int
 }
 
-func (n *pingOnTimer) StateDigest(_ *Ctx, w io.Writer) {
-	var buf [9]byte
-	buf[0] = 'P'
-	binary.LittleEndian.PutUint64(buf[1:], uint64(n.received))
-	w.Write(buf[:])
+func (n *pingOnTimer) AppendDigest(_ sys.View, b []byte) []byte {
+	b = append(b, 'P')
+	return binary.LittleEndian.AppendUint64(b, uint64(n.received))
 }
 
-func (n *pingOnTimer) OnRestart(ctx *Ctx) {
+func (n *pingOnTimer) OnStart(ctx sys.Ctx) {
 	ctx.SetTimer("t", 10)
 }
 
-func (n *pingOnTimer) OnTimer(ctx *Ctx, name string) {
+func (n *pingOnTimer) OnTimer(ctx sys.Ctx, name string) {
 	ctx.Send(n.peer, msg(1))
 	ctx.SetTimer(name, 10)
 }
 
-func (n *pingOnTimer) OnMessage(*Ctx, int, []byte) {
+func (n *pingOnTimer) OnMessage(sys.Ctx, sys.Addr, []byte) {
 	n.received++
 }
 
 func TestPausedNodeDefersThenReceivesBurst(t *testing.T) {
-	made := map[int]*pingOnTimer{}
-	s := New(testConfig(1), []int{0, 1},
-		stable(made, func(id int) *pingOnTimer {
-			return &pingOnTimer{peer: 1 - id}
+	made := map[sys.Addr]*pingOnTimer{}
+	s := New(testConfig(1), ids(0, 1),
+		stable(made, func(id sys.Addr) *pingOnTimer {
+			return &pingOnTimer{peer: other(id)}
 		}))
 	s.Start()
 
 	if err := s.RunUntil(50); err != nil {
 		t.Fatal(err)
 	}
-	before := made[0].received
+	before := made[n(0)].received
 
-	s.InjectFault(NewPauseFault(0, 100))
+	s.InjectFault(NewPauseFault(n(0), 100))
 	if err := s.RunUntil(140); err != nil {
 		t.Fatal(err)
 	}
-	if made[0].received != before {
+	if made[n(0)].received != before {
 		t.Fatalf("paused node received %d messages while frozen",
-			made[0].received-before)
+			made[n(0)].received-before)
 	}
 
 	if err := s.RunUntil(160); err != nil {
 		t.Fatal(err)
 	}
-	if made[0].received <= before {
+	if made[n(0)].received <= before {
 		t.Fatal("deferred messages were never delivered after resume")
 	}
 }
 
 func TestSecondCrashDoesNotStrandPendingRestart(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, noop)
+	s := New(testConfig(1), ids(0, 1), noop)
 	s.Start()
 
-	s.InjectFault(NewCrashFault(0, false, 100)) // restart scheduled for t=100
+	s.InjectFault(NewCrashFault(n(0), false, 100)) // restart scheduled for t=100
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Crashed {
+	if got := s.Status(n(0)); got != Crashed {
 		t.Fatalf("status = %v, want Crashed", got)
 	}
 
-	s.InjectFault(NewCrashFault(0, false, 0)) // crash again while down
+	s.InjectFault(NewCrashFault(n(0), false, 0)) // crash again while down
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
@@ -254,48 +252,48 @@ func TestSecondCrashDoesNotStrandPendingRestart(t *testing.T) {
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Healthy {
+	if got := s.Status(n(0)); got != Healthy {
 		t.Fatalf("status at t=200 = %v, want Healthy (second crash stranded "+
 			"the pending restart)", got)
 	}
 }
 
 func TestRestartFaultRunsFullRestartPath(t *testing.T) {
-	made := map[int]*bootRecorder{}
-	s := New(testConfig(1), []int{0, 1},
-		stable(made, func(int) *bootRecorder { return &bootRecorder{} }))
+	made := map[sys.Addr]*bootRecorder{}
+	s := New(testConfig(1), ids(0, 1),
+		stable(made, func(sys.Addr) *bootRecorder { return &bootRecorder{} }))
 	s.Start()
 
-	s.InjectFault(NewCrashFault(0, false, 0)) // stays down
+	s.InjectFault(NewCrashFault(n(0), false, 0)) // stays down
 	if err := s.RunUntil(10); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Crashed {
+	if got := s.Status(n(0)); got != Crashed {
 		t.Fatalf("status = %v, want Crashed", got)
 	}
 
-	s.InjectFault(NewRestartFault(0))
+	s.InjectFault(NewRestartFault(n(0)))
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
 	}
 
-	if got := s.Status(0); got != Healthy {
+	if got := s.Status(n(0)); got != Healthy {
 		t.Fatalf("status = %v, want Healthy", got)
 	}
-	if made[0].boots != 2 {
-		t.Fatalf("OnRestart called %d times, want 2", made[0].boots)
+	if made[n(0)].boots != 2 {
+		t.Fatalf("OnRestart called %d times, want 2", made[n(0)].boots)
 	}
 }
 
 func TestRestartOfHealthyNodeIsTracedNotFatal(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1}, noop)
+	s := New(testConfig(1), ids(0, 1), noop)
 	s.Start()
 
-	s.InjectFault(NewRestartFault(0)) // node 0 is up
+	s.InjectFault(NewRestartFault(n(0))) // node 0 is up
 	if err := s.RunUntil(10); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Status(0); got != Healthy {
+	if got := s.Status(n(0)); got != Healthy {
 		t.Fatalf("status = %v, want Healthy", got)
 	}
 
@@ -309,29 +307,29 @@ type randRecorder struct {
 	draws []int64
 }
 
-func (n *randRecorder) OnRestart(ctx *Ctx) {
+func (n *randRecorder) OnStart(ctx sys.Ctx) {
 	n.draws = append(n.draws, ctx.Rand().Int64N(1<<40))
 }
 
-func (n *randRecorder) OnMessage(*Ctx, int, []byte) {}
-func (n *randRecorder) OnTimer(*Ctx, string)        {}
+func (n *randRecorder) OnMessage(sys.Ctx, sys.Addr, []byte) {}
+func (n *randRecorder) OnTimer(sys.Ctx, string)             {}
 
 func TestRestartReseedsAndKeepsOneStream(t *testing.T) {
-	made := map[int]*randRecorder{}
-	s := New(testConfig(7), []int{0, 1},
-		stable(made, func(_ int) *randRecorder {
+	made := map[sys.Addr]*randRecorder{}
+	s := New(testConfig(7), ids(0, 1),
+		stable(made, func(_ sys.Addr) *randRecorder {
 			return &randRecorder{}
 		}))
 	s.Start()
 
 	for range 3 {
-		s.InjectFault(NewCrashFault(0, false, 10))
+		s.InjectFault(NewCrashFault(n(0), false, 10))
 		if err := s.RunUntil(s.Now() + 50); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	n := made[0]
+	n := made[n(0)]
 	if len(n.draws) != 4 {
 		t.Fatalf("got %d boots, want 4", len(n.draws))
 	}
@@ -348,54 +346,54 @@ type selfRand struct {
 	draw int64
 }
 
-func (n *selfRand) OnRestart(ctx *Ctx) {
+func (n *selfRand) OnStart(ctx sys.Ctx) {
 	n.draw = ctx.Rand().Int64N(1 << 40)
 }
-func (n *selfRand) OnMessage(*Ctx, int, []byte) {}
-func (n *selfRand) OnTimer(*Ctx, string)        {}
+func (n *selfRand) OnMessage(sys.Ctx, sys.Addr, []byte) {}
+func (n *selfRand) OnTimer(sys.Ctx, string)             {}
 
 // Dense ids hide id/index confusion, since there they're equal. {5,7,9} catches
 // it across streams, links and rules.
 func TestNonDenseNodeIDs(t *testing.T) {
-	ids := []int{5, 7, 9}
-	made := map[int]*selfRand{}
-	s := New(testConfig(3), ids,
-		stable(made, func(int) *selfRand { return &selfRand{} }))
+	machines := ids(5, 7, 9)
+	made := map[sys.Addr]*selfRand{}
+	s := New(testConfig(3), machines,
+		stable(made, func(sys.Addr) *selfRand { return &selfRand{} }))
 	s.Start()
 
-	seen := map[int64]int{}
-	for _, id := range ids {
+	seen := map[int64]sys.Addr{}
+	for _, id := range machines {
 		d := made[id].draw
 		if other, dup := seen[d]; dup {
-			t.Fatalf("nodes %d and %d share an RNG stream", other, id)
+			t.Fatalf("nodes %s and %s share an RNG stream", other, id)
 		}
 		seen[d] = id
 	}
 
-	s.network.partition([]int{5}, []int{7, 9})
-	if s.network.reachable(5, 7, s.Now()) {
+	s.network.partition(ids(5), ids(7, 9))
+	if s.network.reachable(n(5), n(7), s.Now()) {
 		t.Error("partition did not block 5->7")
 	}
-	if !s.network.reachable(7, 9, s.Now()) {
+	if !s.network.reachable(n(7), n(9), s.Now()) {
 		t.Error("partition wrongly blocked 7->9")
 	}
 	s.network.heal(0)
-	if !s.network.reachable(5, 7, s.Now()) {
+	if !s.network.reachable(n(5), n(7), s.Now()) {
 		t.Error("heal did not restore 5->7")
 	}
 }
 
 type selfSender struct{}
 
-func (selfSender) OnRestart(ctx *Ctx) {
+func (selfSender) OnStart(ctx sys.Ctx) {
 	ctx.Send(ctx.Self(), msg(1))
 }
-func (selfSender) OnMessage(*Ctx, int, []byte) {}
-func (selfSender) OnTimer(*Ctx, string)        {}
+func (selfSender) OnMessage(sys.Ctx, sys.Addr, []byte) {}
+func (selfSender) OnTimer(sys.Ctx, string)             {}
 
 func TestSelfSendPanics(t *testing.T) {
-	s := New(testConfig(1), []int{0, 1},
-		func(int) Handler { return selfSender{} })
+	s := New(testConfig(1), ids(0, 1),
+		func(sys.Addr) sys.Program { return selfSender{} })
 	s.Start()
 	if err := s.RunUntil(1); !errors.Is(err, ErrHandlerPanic) {
 		t.Fatalf("got %v, want ErrHandlerPanic", err)
@@ -404,24 +402,24 @@ func TestSelfSendPanics(t *testing.T) {
 
 func TestFaultScheduleIsDeterministic(t *testing.T) {
 	run := func() (uint64, uint64) {
-		made := map[int]*pingOnTimer{}
+		made := map[sys.Addr]*pingOnTimer{}
 		cfg := testConfig(99)
 		cfg.NetworkConfig = NetworkConfig{
 			Delay:          DelaySpec{Kind: DelayUniform, Base: 5, Spread: 20},
 			LossPPM:        50_000,
 			DuplicationPPM: 10_000,
 		}
-		s := New(cfg, []int{0, 1},
-			stable(made, func(id int) *pingOnTimer {
-				return &pingOnTimer{peer: 1 - id}
+		s := New(cfg, ids(0, 1),
+			stable(made, func(id sys.Addr) *pingOnTimer {
+				return &pingOnTimer{peer: other(id)}
 			}))
 		s.Start()
 
-		s.ScheduleFault(100, NewCrashFault(0, false, 50))
-		s.ScheduleFault(300, NewPauseFault(1, 100))
-		s.ScheduleFault(500, NewPartitionFault([]int{0}, []int{1}))
+		s.ScheduleFault(100, NewCrashFault(n(0), false, 50))
+		s.ScheduleFault(300, NewPauseFault(n(1), 100))
+		s.ScheduleFault(500, NewPartitionFault(ids(0), ids(1)))
 		s.ScheduleFault(700, NewHealFault(0))
-		s.ScheduleFault(900, NewCrashFault(1, true, 100))
+		s.ScheduleFault(900, NewCrashFault(n(1), true, 100))
 
 		if err := s.RunUntil(2000); err != nil {
 			t.Fatal(err)
@@ -442,15 +440,15 @@ func TestFaultScheduleIsDeterministic(t *testing.T) {
 
 func TestDifferentSeedsDiverge(t *testing.T) {
 	run := func(seed uint64) uint64 {
-		made := map[int]*pingOnTimer{}
+		made := map[sys.Addr]*pingOnTimer{}
 		cfg := testConfig(seed)
 		cfg.NetworkConfig = NetworkConfig{
 			Delay:   DelaySpec{Kind: DelayUniform, Base: 5, Spread: 20},
 			LossPPM: 100_000,
 		}
-		s := New(cfg, []int{0, 1},
-			stable(made, func(id int) *pingOnTimer {
-				return &pingOnTimer{peer: 1 - id}
+		s := New(cfg, ids(0, 1),
+			stable(made, func(id sys.Addr) *pingOnTimer {
+				return &pingOnTimer{peer: other(id)}
 			}))
 		s.Start()
 		if err := s.RunUntil(1000); err != nil {
@@ -465,25 +463,25 @@ func TestDifferentSeedsDiverge(t *testing.T) {
 }
 
 func TestSyncDoesNotCoverLaterWrites(t *testing.T) {
-	s := New(testConfig(1), []int{0},
-		func(id int) Handler {
+	s := New(testConfig(1), ids(0),
+		func(id sys.Addr) sys.Program {
 			return effectHandler{
-				onRestart: func(c *Ctx) {
-					c.Put("k", []byte("durable"))
-					c.Sync()
-					c.Put("k", []byte("not durable"))
+				onRestart: func(c sys.Ctx) {
+					c.Volume("data").Put("k", []byte("durable"))
+					c.Volume("data").Sync()
+					c.Volume("data").Put("k", []byte("not durable"))
 				},
 			}
 		})
 	s.Start()
 
 	// Crash without a wipe: everything written since the last Sync is lost.
-	s.InjectFault(NewCrashFault(0, false, 0)) // stays down
+	s.InjectFault(NewCrashFault(n(0), false, 0)) // stays down
 	if err := s.RunUntilQuiescent(); err != nil {
 		t.Fatal(err)
 	}
 
-	got, ok := s.Get(0, "k")
+	got, ok := s.Get(n(0), "k")
 	if !ok {
 		t.Fatal("the synced write did not survive the crash")
 	}
@@ -494,52 +492,66 @@ func TestSyncDoesNotCoverLaterWrites(t *testing.T) {
 }
 
 type counterSender struct {
-	peer int
+	peer sys.Addr
 	next int64
 	got  []int64
 }
 
-func (n *counterSender) OnRestart(ctx *Ctx) {
-	if n.peer >= 0 {
+func (n *counterSender) OnStart(ctx sys.Ctx) {
+	if n.peer != "" {
 		ctx.SetTimer("t", 10)
 	}
 }
 
-func (n *counterSender) OnTimer(ctx *Ctx, name string) {
+func (n *counterSender) OnTimer(ctx sys.Ctx, name string) {
 	n.next++
 	ctx.Send(n.peer, msg(n.next))
 	ctx.SetTimer(name, 10)
 }
 
-func (n *counterSender) OnMessage(_ *Ctx, _ int, msg []byte) {
+func (n *counterSender) OnMessage(_ sys.Ctx, _ sys.Addr, msg []byte) {
 	n.got = append(n.got, msgN(msg))
 }
 
 // node 0 is paused, node 1 keeps sending. a message that lands exactly at
 // resume time must not be delivered before the ones that waited.
 func TestResumeKeepsLinkFIFO(t *testing.T) {
-	made := map[int]*counterSender{}
-	s := New(delayedConfig(1, 10), []int{0, 1},
-		stable(made, func(id int) *counterSender {
-			if id == 0 {
-				return &counterSender{peer: -1}
+	made := map[sys.Addr]*counterSender{}
+	s := New(delayedConfig(1, 10), ids(0, 1),
+		stable(made, func(id sys.Addr) *counterSender {
+			if id == n(0) {
+				return &counterSender{}
 			}
-			return &counterSender{peer: 0}
+			return &counterSender{peer: n(0)}
 		}))
 	s.Start()
 
 	if err := s.RunUntil(50); err != nil {
 		t.Fatal(err)
 	}
-	s.InjectFault(NewPauseFault(0, 100)) // send at 140 lands at 150, the resume time
+	s.InjectFault(NewPauseFault(n(0), 100)) // send at 140 lands at 150, the resume time
 	if err := s.RunUntil(300); err != nil {
 		t.Fatal(err)
 	}
 
-	got := made[0].got
+	got := made[n(0)].got
 	for i := 1; i < len(got); i++ {
 		if got[i] <= got[i-1] {
 			t.Fatalf("reordered after resume: %v", got)
 		}
 	}
 }
+
+func (*bootRecorder) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (twoPhaseWriter) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (*pingOnTimer) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (*randRecorder) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (*selfRand) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (selfSender) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (*counterSender) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
