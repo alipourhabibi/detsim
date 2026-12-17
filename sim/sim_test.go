@@ -315,3 +315,23 @@ func droppedOrRefused(s *Sim, detail string) int {
 		return (r.Kind == RecRefused || r.Kind == RecDropped) && r.Detail == detail
 	}))
 }
+
+// A panic in an observer stops the run with ErrHarnessPanic, even under
+// KillProcess, and is not blamed on the program.
+func TestObserverPanicIsAHarnessPanic(t *testing.T) {
+	cfg := testConfig(1)
+	cfg.OnFault = KillProcess
+	cfg.Observers = append(cfg.Observers, ObserverFunc(func(r Record) {
+		if r.Kind == RecTimerSet {
+			panic("observer broke")
+		}
+	}))
+	s := newSim(cfg, ids(0), func(sys.Addr) sys.Program { return namedTimer{name: "t"} })
+	err := s.RunUntil(100)
+	if !errors.Is(err, ErrHarnessPanic) || !strings.Contains(err.Error(), "observer broke") {
+		t.Fatalf("got %v, want ErrHarnessPanic from the observer", err)
+	}
+	if s.Status(n(0)) != Healthy {
+		t.Fatal("the program was blamed for the observer's panic")
+	}
+}

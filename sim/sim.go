@@ -66,6 +66,8 @@ type Sim struct {
 	err     error // the error that ended the run; every later run call returns it.
 	stepErr error // a fault inside an input's apply, for dispatch to return
 
+	observerErr error // the first observer panic; it ends the run.
+
 	queue   eventQueue
 	streams *streams
 	loader  Loader
@@ -310,6 +312,9 @@ func (s *Sim) run() (bool, error) {
 		s.endStep()
 		err = s.runInvariants()
 	}
+	if s.observerErr != nil {
+		err = s.observerErr
+	}
 	if err != nil {
 		s.err = err
 	}
@@ -420,8 +425,19 @@ func (s *Sim) emit(r Record) {
 		s.hash.record(&r)
 	}
 	for _, o := range s.observers {
-		o.Observe(r)
+		s.observe(o, r)
 	}
+}
+
+// observe hands r to one observer. A panic there is a harness bug: it stops
+// the run with ErrHarnessPanic at the end of the step, whatever OnFault says.
+func (s *Sim) observe(o Observer, r Record) {
+	defer func() {
+		if x := recover(); x != nil && s.observerErr == nil {
+			s.observerErr = fmt.Errorf("%w at t=%d #%d in an observer: %v", ErrHarnessPanic, s.now, s.current, x)
+		}
+	}()
+	o.Observe(r)
 }
 
 // endStep closes a step: the step end record, then the state digests and the
