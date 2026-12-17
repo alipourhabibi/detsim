@@ -3,7 +3,6 @@ package sim
 import (
 	"errors"
 	"fmt"
-	"io"
 	"testing"
 )
 
@@ -40,7 +39,7 @@ func (runaway) OnRestart(ctx *Ctx) {
 func (runaway) OnTimer(ctx *Ctx, name string) {
 	ctx.SetTimer(name, 0)
 }
-func (runaway) OnMessage(*Ctx, int, Message) {}
+func (runaway) OnMessage(*Ctx, int, []byte) {}
 
 // A zero-delay timer re-armed from its own handler is a realistic protocol bug.
 // Without the cap it hangs the test binary instead of failing it.
@@ -150,36 +149,31 @@ func TestClockSkew(t *testing.T) {
 	}
 }
 
-type sliceMsg struct{ Vals []int64 }
-
-func (m sliceMsg) HashInto(w io.Writer) {
-	h := hashTag(w, 'S')
-	for _, v := range m.Vals {
-		h.i64(v)
-	}
-}
-
-func (m sliceMsg) Equal(o any) bool { _, ok := o.(sliceMsg); return ok }
-
-// The sender keeps the slice and changes it while the message is on the wire.
-func TestMessageChangedAfterSend(t *testing.T) {
-	vals := []int64{1}
+// The sender keeps its buffer and changes it while the message is on the
+// wire. Send copied it, so what arrives is what was sent.
+func TestSendCopiesBuffer(t *testing.T) {
+	buf := []byte("before")
+	var got []byte
 	s := New(delayedConfig(1, 10), []int{0, 1}, func(id int) Handler {
 		if id != 0 {
-			return NoOpHandler{}
+			return effectHandler{onMessage: func(_ *Ctx, _ int, b []byte) { got = b }}
 		}
 		return effectHandler{
 			onRestart: func(c *Ctx) {
-				c.Send(1, sliceMsg{Vals: vals})
+				c.Send(1, buf)
+				copy(buf, "after!") // same turn, after Send
 				c.SetTimer("change", 5)
 			},
-			onTimer: func(*Ctx, string) { vals[0] = 2 },
+			onTimer: func(*Ctx, string) { copy(buf, "later!") },
 		}
 	})
 	s.Start()
 
-	if err := s.RunUntilQuiescent(); !errors.Is(err, ErrMessageChanged) {
-		t.Fatalf("got %v, want ErrMessageChanged", err)
+	if err := s.RunUntilQuiescent(); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "before" {
+		t.Fatalf("got %q, want %q", got, "before")
 	}
 }
 
@@ -197,8 +191,8 @@ func (n *panicky) OnRestart(ctx *Ctx) {
 	}
 }
 
-func (n *panicky) OnTimer(*Ctx, string)         {}
-func (n *panicky) OnMessage(*Ctx, int, Message) {}
+func (n *panicky) OnTimer(*Ctx, string)        {}
+func (n *panicky) OnMessage(*Ctx, int, []byte) {}
 
 // these panics must come back as run errors. Sweep runs sims in goroutines,
 // so a panic that escapes kills the whole sweep.

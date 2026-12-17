@@ -47,8 +47,8 @@ const (
 	clients    = 3
 	retryMs    = 100
 	leaseMs    = 300
-	until      = sim.Time(4000)
-	healBudget = sim.Duration(10 * (retryMs + leaseMs))
+	until      = sim.Time(4 * sim.Second)
+	healBudget = 10 * (retryMs + leaseMs) * sim.Millisecond
 )
 
 var (
@@ -107,18 +107,19 @@ type checker struct {
 // get a storm. Same seed, same weather.
 func (c *checker) swarm(seed uint64) (sim.NetworkConfig, sim.PlanConfig) {
 	r := sim.NewStream(seed, sim.StreamSwarm)
+	ms := func(n int64) sim.Duration { return sim.Duration(n) * sim.Millisecond }
 	weight := func() int { return int(r.Int64N(2) * (1 + r.Int64N(6))) } // off half the time
 
 	net := sim.NetworkConfig{
-		Delay:   sim.DelaySpec{Kind: sim.DelayUniform, Base: sim.Duration(1 + r.Int64N(4)), Spread: sim.Duration(1 + r.Int64N(20))},
+		Delay:   sim.DelaySpec{Kind: sim.DelayUniform, Base: ms(1 + r.Int64N(4)), Spread: ms(1 + r.Int64N(20))},
 		LossPPM: uint32(r.Int64N(50_000)), // up to 5 percent
 	}
 	plan := sim.PlanConfig{
 		Until:       until,
-		MeanGap:     sim.Duration(50 + r.Int64N(400)),
+		MeanGap:     ms(50 + r.Int64N(400)),
 		MaxDown:     int(1 + r.Int64N(2)),
-		MaxDowntime: sim.Duration(1 + r.Int64N(leaseMs)),
-		MaxPause:    sim.Duration(1 + r.Int64N(2*leaseMs)),
+		MaxDowntime: ms(1 + r.Int64N(leaseMs)),
+		MaxPause:    ms(1 + r.Int64N(2*leaseMs)),
 		// No disk wipes. A single server that loses its disk loses the lock
 		// owner, and no single-server lock survives that, so every wipe of
 		// node 0 is a known failure that hides the bug this hunts for.
@@ -182,8 +183,6 @@ func runErr(err error) failure {
 		return failure{"livelock", err}
 	case errors.Is(err, sim.ErrHandlerPanic), errors.Is(err, sim.ErrFaultPanic):
 		return failure{"panic", err}
-	case errors.Is(err, sim.ErrMessageChanged):
-		return failure{"message", err}
 	case errors.As(err, &inv):
 		return failure{"invariant", err}
 	}
@@ -367,7 +366,7 @@ func (c *checker) runOne(s uint64) int {
 	sim, cl := c.build(s, plan)
 	err := c.check(sim, cl)
 	if err == nil {
-		fmt.Printf("seed %d: clean, %d faults over %d ms\n", s, plan.Len(), until)
+		fmt.Printf("seed %d: clean, %d faults over %d ms\n", s, plan.Len(), until/1000)
 		return 0
 	}
 	code, _ := c.fail(s, plan, err)
@@ -466,7 +465,7 @@ func (c *checker) saveCorpus(fails []sim.SeedFailure) error {
 	}
 	defer f.Close()
 
-	header := fmt.Sprintf("lockcheck clients=%d retry=%d lease=%d until=%d\n"+
+	header := fmt.Sprintf("lockcheck clients=%d retry=%d lease=%d until=%dus\n"+
 		"network and plan config are drawn per seed (swarm)", clients, retryMs, leaseMs, until)
 	return sim.SaveCorpus(f, header, sim.MergeCorpus(old, fails))
 }

@@ -28,7 +28,7 @@ type transport struct {
 }
 
 func (t *transport) Send(to int, msg lockserver.Msg) {
-	t.turn.Ctx().Send(to, msg)
+	t.turn.Ctx().Send(to, lockserver.Encode(msg))
 }
 
 type storage struct {
@@ -58,7 +58,7 @@ func (t *timers) SetTimer(name string, afterMs int64) {
 	if name == "retry" {
 		afterMs += t.work.Int64N(afterMs/2 + 1)
 	}
-	t.turn.Ctx().SetTimer(name, sim.Duration(afterMs))
+	t.turn.Ctx().SetTimer(name, sim.Duration(afterMs)*sim.Millisecond)
 }
 
 func (t *timers) CancelTimer(name string) {
@@ -114,10 +114,14 @@ func (d *ServerDriver) OnTimer(ctx *sim.Ctx, name string) {
 	// the server has no timers
 }
 
-func (d *ServerDriver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
+func (d *ServerDriver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
+	msg, err := lockserver.Decode(data)
+	if err != nil {
+		panic(err)
+	}
 	switch m := msg.(type) {
 	case lockserver.Acquire:
 		d.node.OnAcquire(from, m)
@@ -172,10 +176,14 @@ func (d *ClientDriver) OnTimer(ctx *sim.Ctx, name string) {
 	}
 }
 
-func (d *ClientDriver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
+func (d *ClientDriver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
+	msg, err := lockserver.Decode(data)
+	if err != nil {
+		panic(err)
+	}
 	m, ok := msg.(lockserver.Granted)
 	if !ok {
 		panic(fmt.Sprintf("lockserver: client got %T", msg))
@@ -296,7 +304,7 @@ func (c *Cluster) CheckHistory() error {
 	}
 
 	// A grant is a leak only if the client had time to release and did not
-	cutoff := now - sim.Time(c.leaseMs)
+	cutoff := now.Add(-sim.Duration(c.leaseMs) * sim.Millisecond)
 
 	for _, s := range sim.Unclosed(spans) {
 		if s.From > cutoff {

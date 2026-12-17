@@ -9,7 +9,7 @@ import (
 
 const (
 	masterID = 1
-	endTime  = 100_000
+	endTime  = sim.Time(100 * sim.Second)
 )
 
 func slaveIDs() []int { return []int{2, 3, 4} }
@@ -33,7 +33,7 @@ func TestMasterPingerDeterminism(t *testing.T) {
 			Seed:          seed,
 			MaxEvents:     1_000_000,
 			TraceLevel:    sim.TraceHashEventsAndState,
-			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20}},
+			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 		}
 		s := NewMasterSlavePinger(config, masterID, slaveIDs())
 		s.Start()

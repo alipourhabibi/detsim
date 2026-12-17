@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// Everything that can be hashed into the trace.
+// Hashable is a fault that can be hashed into the trace.
 type Hashable interface {
 	HashInto(w io.Writer)
 	Equal(other any) bool
@@ -27,11 +27,6 @@ type StateDigester interface {
 // ctx is read only
 type StateReporter interface {
 	StateString(ctx *Ctx) string
-}
-
-// A protocol message. Message is Hashable so payloads are checked at compile time
-type Message interface {
-	Hashable
 }
 
 type EntryKind uint8
@@ -128,7 +123,7 @@ func (e Entry) String() string {
 	case EnEvent, EnDropped, EnDeferred:
 		what = e.Event.Describe()
 	case EnSent, EnDuplicated:
-		what = fmt.Sprintf("%v -> %d", e.Event.Payload, e.Target)
+		what = fmt.Sprintf("%s -> %d", FormatData(e.Event.Data), e.Target)
 	default:
 		what = e.Reason
 	}
@@ -224,10 +219,12 @@ func (t *Trace) hashEvents(kind EntryKind, e Event, reason string) {
 	t.buf = append(t.buf, e.Name...)
 	t.buf = binary.LittleEndian.AppendUint64(t.buf, uint64(len(reason)))
 	t.buf = append(t.buf, reason...)
+	t.buf = binary.LittleEndian.AppendUint64(t.buf, uint64(len(e.Data)))
+	t.buf = append(t.buf, e.Data...)
 	t.h.Write(t.buf)
 
-	if e.Payload != nil {
-		e.Payload.HashInto(t.h)
+	if e.Fault != nil {
+		e.Fault.HashInto(t.h)
 	}
 }
 
@@ -329,13 +326,13 @@ func (t *Trace) Deferred(e Event) {
 //
 // at and parent have to be passed in: Trace doesn't know the clock, and parent
 // is what links the send back to the event whose handler emitted it.
-func (t *Trace) Sent(at Time, parent uint64, from, to int, msg Message) {
+func (t *Trace) Sent(at Time, parent uint64, from, to int, data []byte) {
 	t.emit(EnSent, Event{
-		At:      at,
-		Parent:  parent,
-		Source:  from,
-		Target:  to,
-		Payload: msg,
+		At:     at,
+		Parent: parent,
+		Source: from,
+		Target: to,
+		Data:   data,
 	}, "")
 }
 
@@ -445,9 +442,9 @@ func (t *Trace) Lanes(w io.Writer, nodes []int) error {
 				} else {
 					line[lo*width+6] = '<'
 				}
-				put(to, fmt.Sprintf("%v", e.Event.Payload))
+				put(to, FormatData(e.Event.Data))
 			} else if e.Event.Kind == EvFault {
-				put(-1, fmt.Sprintf("fault: %v", e.Event.Payload))
+				put(-1, fmt.Sprintf("fault: %v", e.Event.Fault))
 			} else {
 				put(lane(e.Event.Target), "* "+e.Event.Name)
 			}
@@ -544,7 +541,7 @@ func (t *Trace) Mermaid(w io.Writer, nodes []int, opts MermaidOpts) error {
 			if e.Event.Kind != EvDeliver {
 				continue
 			}
-			a := arrow{e.Event.Source, e.Event.Target, fmt.Sprintf("%v", e.Event.Payload)}
+			a := arrow{e.Event.Source, e.Event.Target, FormatData(e.Event.Data)}
 
 			// Collapse a run of identical retries, even across time: entries
 			// that print nothing don't break the run.

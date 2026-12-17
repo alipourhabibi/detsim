@@ -2,13 +2,13 @@ package maslave
 
 import (
 	"encoding/binary"
-	"fmt"
 	"io"
 
 	"github.com/alipourhabibi/detsim/protocol/maslave"
 	"github.com/alipourhabibi/detsim/sim"
 )
 
+// tickPeriod is in milliseconds, the protocol's unit.
 const (
 	tickPeriod = 100
 )
@@ -40,9 +40,13 @@ func (d *Driver) OnTimer(ctx *sim.Ctx, name string) {
 	d.node.OnTick(name)
 }
 
-func (d *Driver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
+func (d *Driver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
+	msg, err := maslave.Decode(data)
+	if err != nil {
+		panic(err)
+	}
 	d.node.OnMessage(from, msg)
 }
 
@@ -55,21 +59,18 @@ type transport struct {
 }
 
 func (t transport) Send(to int, msg any) {
-	m, ok := msg.(sim.Message)
-	if !ok {
-		panic(fmt.Sprintf("maslavesim: %T is not a sim.Message", msg))
-	}
-	t.turn.Ctx().Send(to, m)
+	t.turn.Ctx().Send(to, maslave.Encode(msg))
 }
 
 type clock struct {
 	turn *sim.Turn
 }
 
-func (c clock) Now() int64 { return int64(c.turn.Ctx().Now()) }
+// Now is in milliseconds, the protocol's unit.
+func (c clock) Now() int64 { return int64(c.turn.Ctx().Now()) / int64(sim.Millisecond) }
 
 func (c clock) SetTimer(name string, after int64) {
-	c.turn.Ctx().SetTimer(name, sim.Duration(after))
+	c.turn.Ctx().SetTimer(name, sim.Duration(after)*sim.Millisecond)
 }
 
 // Node returns the protocol state of node id. Call it again after a restart,

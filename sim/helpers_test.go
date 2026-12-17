@@ -2,22 +2,18 @@ package sim
 
 import (
 	"bytes"
-	"io"
+	"encoding/binary"
 	"testing"
 )
 
-type testMsg struct {
-	N int64
+// msg is a test message: n as 8 bytes little-endian.
+func msg(n int64) []byte {
+	return binary.LittleEndian.AppendUint64(nil, uint64(n))
 }
 
-func (m testMsg) HashInto(w io.Writer) {
-	h := hashTag(w, 'T')
-	h.i64(m.N)
-}
-
-func (m testMsg) Equal(other any) bool {
-	o, ok := other.(testMsg)
-	return ok && o == m
+// msgN reads back what msg wrote.
+func msgN(b []byte) int64 {
+	return int64(binary.LittleEndian.Uint64(b))
 }
 
 func testConfig(seed uint64) Config {
@@ -83,7 +79,7 @@ func wantPanic(t *testing.T, what string) func() {
 type effectHandler struct {
 	onRestart func(*Ctx)
 	onTimer   func(*Ctx, string)
-	onMessage func(*Ctx, int, Message)
+	onMessage func(*Ctx, int, []byte)
 }
 
 func (h effectHandler) OnRestart(c *Ctx) {
@@ -98,7 +94,7 @@ func (h effectHandler) OnTimer(c *Ctx, name string) {
 	}
 }
 
-func (h effectHandler) OnMessage(c *Ctx, from int, m Message) {
+func (h effectHandler) OnMessage(c *Ctx, from int, m []byte) {
 	if h.onMessage != nil {
 		h.onMessage(c, from, m)
 	}

@@ -22,7 +22,7 @@ func main() {
 		Seed:          *seed,
 		MaxEvents:     1_000_000,
 		TraceLevel:    sim.TraceHashEventsAndState,
-		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20}},
+		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 	}
 	s := pingpong.NewPingPong(config, 0, 1, *rounds)
 	s.Start()

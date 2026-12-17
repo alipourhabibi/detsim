@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 )
@@ -100,7 +101,8 @@ func (c *Ctx) Keys() []string {
 // turn sees them. Other nodes see nothing until the callback returns.
 // Sync decides what survives a crash.
 
-func (c *Ctx) Send(to int, msg Message) {
+// Send copies data, so the caller may reuse its buffer at once.
+func (c *Ctx) Send(to int, data []byte) {
 	c.checkWrite()
 	if to == c.self {
 		panic(fmt.Sprintf("sim: node %d sent to itself", to))
@@ -108,7 +110,7 @@ func (c *Ctx) Send(to int, msg Message) {
 	if _, ok := c.sim.index[to]; !ok {
 		panic(fmt.Sprintf("sim: node %d sent to unknown node %d", c.self, to))
 	}
-	c.out.buf = append(c.out.buf, Effect{Kind: EfSend, To: to, Msg: msg})
+	c.out.buf = append(c.out.buf, Effect{Kind: EfSend, To: to, Data: bytes.Clone(data)})
 }
 
 func (c *Ctx) SetTimer(name string, after Duration) {

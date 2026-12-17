@@ -2,13 +2,19 @@ package sim
 
 import "fmt"
 
-// Virtual time in milliseconds
-// Time is an absolute instant in virtual milliseconds.
+// Time is an absolute instant in virtual microseconds since the run began.
 type Time int64
 
-// Duration is a span of virtual milliseconds. Distinct from Time so a duration
+// Duration is a span of virtual microseconds. Distinct from Time so a duration
 // can never be passed where an instant is expected.
 type Duration int64
+
+// The unit is fixed: changing it changes every saved run.
+const (
+	Microsecond Duration = 1
+	Millisecond          = 1000 * Microsecond
+	Second               = 1000 * Millisecond
+)
 
 type EventKind uint8
 
@@ -37,7 +43,6 @@ type Event struct {
 
 	Epoch uint64 // destination's epoch at schedule time; stale => discard
 	Conn  uint64 // EvDeliver only: link epoch at send time; stale => discard
-	Sum   uint64 // EvDeliver only: message hash at send time; changed => error
 	Token uint64 // EvTimer only: the timer's token at schedule time
 	Name  string // EvTimer only: timer name
 
@@ -46,7 +51,8 @@ type Event struct {
 	// lands exactly at resume time can't pass older ones on the same link.
 	Requeued bool
 
-	Payload Hashable // message body; nil for timers, see Name
+	Data  []byte // EvDeliver only: the message body, a copy made at send
+	Fault Fault  // EvFault only
 }
 
 func (k EventKind) String() string {
@@ -67,13 +73,13 @@ func (k EventKind) String() string {
 func (e Event) Describe() string {
 	switch e.Kind {
 	case EvDeliver:
-		return fmt.Sprintf("deliver %d->%d ep=%d %v", e.Source, e.Target, e.Epoch, e.Payload)
+		return fmt.Sprintf("deliver %d->%d ep=%d %s", e.Source, e.Target, e.Epoch, FormatData(e.Data))
 	case EvTimer:
 		return fmt.Sprintf("timer %q tok=%d", e.Name, e.Token)
 	case EvRestart:
 		return fmt.Sprintf("restart ep=%d", e.Epoch)
 	case EvFault:
-		return fmt.Sprintf("fault %v", e.Payload)
+		return fmt.Sprintf("fault %v", e.Fault)
 	default:
 		return e.Kind.String()
 	}
@@ -81,4 +87,15 @@ func (e Event) Describe() string {
 
 func (e Event) String() string {
 	return fmt.Sprintf("t=%d #%d %s", e.At, e.Seq, e.Describe())
+}
+
+// FormatData prints a message body for a trace: as text when every byte is
+// printable ASCII, so a protocol with a text format reads well, else as hex.
+func FormatData(b []byte) string {
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return fmt.Sprintf("0x%x", b)
+		}
+	}
+	return string(b)
 }

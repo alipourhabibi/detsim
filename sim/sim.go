@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"bytes"
 	"container/heap"
 	"errors"
 	"fmt"
@@ -10,10 +11,9 @@ import (
 )
 
 var (
-	ErrMaxEvents      = errors.New("reached max events")
-	ErrHandlerPanic   = errors.New("handler panic")
-	ErrFaultPanic     = errors.New("fault panic")
-	ErrMessageChanged = errors.New("message changed after send")
+	ErrMaxEvents    = errors.New("reached max events")
+	ErrHandlerPanic = errors.New("handler panic")
+	ErrFaultPanic   = errors.New("fault panic")
 )
 
 type Config struct {
@@ -235,20 +235,19 @@ func (s *Sim) StartWith(p *Plan) {
 }
 
 func (s *Sim) ScheduleFault(at Time, f Fault) uint64 {
-	return s.push(Event{At: at, Kind: EvFault, Source: -1, Target: -1, Payload: f})
+	return s.push(Event{At: at, Kind: EvFault, Source: -1, Target: -1, Fault: f})
 }
 
 func (s *Sim) InjectFault(f Fault) uint64 {
 	return s.ScheduleFault(s.now, f)
 }
 
-func (s *Sim) pushDeliver(from, to int, at Time, msg Message, sum uint64) uint64 {
+func (s *Sim) pushDeliver(from, to int, at Time, data []byte) uint64 {
 	return s.push(Event{
 		At: at, Kind: EvDeliver, Source: from, Target: to,
-		Epoch:   s.node(to).epoch,
-		Conn:    s.network.link(from, to).epoch,
-		Sum:     sum,
-		Payload: msg,
+		Epoch: s.node(to).epoch,
+		Conn:  s.network.link(from, to).epoch,
+		Data:  data,
 	})
 }
 
@@ -488,7 +487,7 @@ func (s *Sim) run() (bool, error) {
 	// Harness level, never reaches handler
 	if evt.Kind == EvFault {
 		s.trace.Record(evt)
-		apply := func() { evt.Payload.(Fault).Apply(s) }
+		apply := func() { evt.Fault.Apply(s) }
 		if err := s.guard(ErrFaultPanic, evt, apply); err != nil {
 			return true, err
 		}
@@ -533,12 +532,6 @@ func (s *Sim) run() (bool, error) {
 		return true, nil
 	}
 
-	if evt.Kind == EvDeliver && msgSum(evt.Payload) != evt.Sum {
-		// The sender changed a slice or map inside the message after Send.
-		return true, fmt.Errorf("%w: %v from n%d to n%d at t=%d #%d",
-			ErrMessageChanged, evt.Payload, evt.Source, evt.Target, s.now, evt.Seq)
-	}
-
 	// reboot before Record, so a restart that can't happen is only traced
 	// as dropped and not also as run
 	if evt.Kind == EvRestart && !n.reboot() {
@@ -575,7 +568,9 @@ func (s *Sim) run() (bool, error) {
 		case EvRestart:
 			n.handler.OnRestart(ctx)
 		case EvDeliver:
-			n.handler.OnMessage(ctx, evt.Source, evt.Payload.(Message))
+			// a copy: the event's Data is in the trace, and the handler may
+			// keep or change what it is given
+			n.handler.OnMessage(ctx, evt.Source, bytes.Clone(evt.Data))
 		case EvTimer:
 			n.handler.OnTimer(ctx, evt.Name)
 		default:
@@ -647,7 +642,7 @@ func (s *Sim) apply(node int, ef *Effect) {
 		s.pushTimer(node, ef.Name, s.now.Add(ef.After), token)
 		s.trace.Note(EnTimerSet, s.now, node, ef.Name, s.current)
 	case EfSend:
-		s.send(node, ef.To, ef.Msg)
+		s.send(node, ef.To, ef.Data)
 	case EfDelete:
 		n.storage.Delete(ef.Key)
 		s.trace.Note(EnDelete, s.now, node, ef.Key, s.current)
@@ -656,19 +651,21 @@ func (s *Sim) apply(node int, ef *Effect) {
 	}
 }
 
-func (s *Sim) send(from, to int, payload Message) {
+// send takes data that is already a copy (Ctx.Send made it), so it is shared
+// by the deliveries and the trace and nobody changes it.
+func (s *Sim) send(from, to int, data []byte) {
 	if from == to {
 		panic("sim: can not send to itself")
 	}
 
-	s.trace.Sent(s.now, s.current, from, to, payload)
+	s.trace.Sent(s.now, s.current, from, to, data)
 
 	l := s.network.link(from, to)
 
 	loss := s.streams.loss.Int64N(1_000_000) < int64(l.lossPPM)
 	dup := s.streams.dup.Int64N(1_000_000) < int64(l.dupPPM)
 
-	base := Event{At: s.now, Kind: EvDeliver, Source: from, Target: to, Payload: payload}
+	base := Event{At: s.now, Kind: EvDeliver, Source: from, Target: to, Data: data}
 
 	if !s.network.reachable(from, to, s.now) {
 		s.trace.Dropped(base, "unreachable at send")
@@ -679,16 +676,15 @@ func (s *Sim) send(from, to int, payload Message) {
 		s.trace.Dropped(base, "loss")
 		return
 	}
-	sum := msgSum(payload)
-	s.scheduleDeliver(from, to, payload, sum)
+	s.scheduleDeliver(from, to, data)
 	if dup {
-		s.scheduleDeliver(from, to, payload, sum)
+		s.scheduleDeliver(from, to, data)
 		s.trace.Note(EnNote, s.now, to, "duplicated", s.current)
 	}
 
 }
 
-func (s *Sim) scheduleDeliver(from, to int, payload Message, sum uint64) {
+func (s *Sim) scheduleDeliver(from, to int, data []byte) {
 	link := s.network.link(from, to)
 	at := s.now.Add(link.delay.Sample(s.streams.delay))
 
@@ -700,15 +696,7 @@ func (s *Sim) scheduleDeliver(from, to int, payload Message, sum uint64) {
 	}
 	link.lastArrival = max(link.lastArrival, at)
 
-	s.pushDeliver(from, to, at, payload, sum) // stamps dest epoch
-}
-
-// msgSum hashes a message. Send stores it and delivery checks it, because the
-// message is passed by reference and a real network would have copied it.
-func msgSum(m Hashable) uint64 {
-	h := fnv.New64a()
-	m.HashInto(h)
-	return h.Sum64()
+	s.pushDeliver(from, to, at, data) // stamps dest epoch
 }
 
 // readCtx builds a read-only Ctx for id. State is read after the turn's

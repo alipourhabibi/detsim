@@ -30,7 +30,7 @@ func (q *eventQueue) Pop() any {
 	old := *q
 	n := len(old)
 	e := old[n-1]
-	old[n-1] = Event{} // release the Payload reference
+	old[n-1] = Event{} // release the Data and Fault references
 	*q = old[:n-1]
 	return e
 }

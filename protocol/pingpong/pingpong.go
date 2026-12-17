@@ -1,8 +1,9 @@
 package pingpong
 
 import (
-	"encoding/binary"
-	"io"
+	"fmt"
+	"strconv"
+	"strings"
 )
 
 type Transport interface {
@@ -14,22 +15,23 @@ type Ball struct {
 	IsPing bool
 }
 
-func (b Ball) HashInto(w io.Writer) {
-	var buf [10]byte
-	buf[0] = 'b'
-	binary.LittleEndian.PutUint64(buf[1:9], b.Round)
+// Encode gives a ball's wire form: "ping 3" or "pong 3".
+func Encode(b Ball) []byte {
+	kind := "pong"
 	if b.IsPing {
-		buf[9] = 1
+		kind = "ping"
 	}
-	w.Write(buf[:])
+	return strconv.AppendUint([]byte(kind+" "), b.Round, 10)
 }
 
-func (b Ball) Equal(other any) bool {
-	o, ok := other.(Ball)
-	if !ok {
-		return false
+// Decode reads what Encode wrote.
+func Decode(data []byte) (Ball, error) {
+	kind, round, _ := strings.Cut(string(data), " ")
+	n, err := strconv.ParseUint(round, 10, 64)
+	if err != nil || (kind != "ping" && kind != "pong") {
+		return Ball{}, fmt.Errorf("pingpong: bad ball %q", data)
 	}
-	return b == o // same fields as HashInto
+	return Ball{Round: n, IsPing: kind == "ping"}, nil
 }
 
 type PingPong struct {

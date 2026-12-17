@@ -16,7 +16,7 @@ func (n *cancelThenSet) OnTimer(ctx *Ctx, name string) {
 	ctx.SetTimer(name, 10) // the set comes after, so it wins
 }
 
-func (n *cancelThenSet) OnMessage(*Ctx, int, Message) {}
+func (n *cancelThenSet) OnMessage(*Ctx, int, []byte) {}
 
 func TestCancelThenSetLeavesTimerArmed(t *testing.T) {
 	made := map[int]*cancelThenSet{}
@@ -68,16 +68,16 @@ func (n *orderedEffects) OnRestart(ctx *Ctx) {
 
 func (n *orderedEffects) OnTimer(ctx *Ctx, _ string) {
 	if n.sendFirst {
-		ctx.Send(n.peer, testMsg{N: 1})
+		ctx.Send(n.peer, msg(1))
 	}
 	ctx.Put("vote", []byte("3"))
 	ctx.Sync()
 	if !n.sendFirst {
-		ctx.Send(n.peer, testMsg{N: 1})
+		ctx.Send(n.peer, msg(1))
 	}
 }
 
-func (n *orderedEffects) OnMessage(*Ctx, int, Message) {}
+func (n *orderedEffects) OnMessage(*Ctx, int, []byte) {}
 
 func TestEffectsApplyInEmissionOrder(t *testing.T) {
 	cases := []struct {
@@ -136,8 +136,8 @@ func (n *bufferReuser) OnRestart(ctx *Ctx) {
 	copy(n.buf, "XXXXX") // caller mutates its buffer after handing it over
 }
 
-func (n *bufferReuser) OnMessage(*Ctx, int, Message) {}
-func (n *bufferReuser) OnTimer(*Ctx, string)         {}
+func (n *bufferReuser) OnMessage(*Ctx, int, []byte) {}
+func (n *bufferReuser) OnTimer(*Ctx, string)        {}
 
 // Put clones. A handler reusing a buffer would otherwise corrupt an earlier
 // write, and that corruption would be schedule-dependent.

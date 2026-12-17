@@ -1,26 +1,13 @@
 package sim
 
 import (
-	"encoding/binary"
-	"io"
 	"math"
 	"testing"
 )
 
-type seqMsg struct {
-	N uint64
-}
-
-func (m seqMsg) HashInto(w io.Writer) {
-	var buf [9]byte
-	buf[0] = 's'
-	binary.LittleEndian.PutUint64(buf[1:], m.N)
-	w.Write(buf[:])
-}
-
-func (m seqMsg) Equal(other any) bool {
-	o, ok := other.(seqMsg)
-	return ok && m.N == o.N
+// seqN reads a message's sequence number, written with msg.
+func seqN(b []byte) uint64 {
+	return uint64(msgN(b))
 }
 
 type sender struct {
@@ -39,7 +26,7 @@ func (s *sender) OnTimer(ctx *Ctx, name string) {
 	if s.sent >= s.count {
 		return
 	}
-	ctx.Send(s.to, seqMsg{N: s.sent})
+	ctx.Send(s.to, msg(int64(s.sent)))
 	s.sent++
 	ctx.SetTimer("tick", s.interval)
 }
@@ -265,13 +252,13 @@ func TestNetworkDelayWithinBounds(t *testing.T) {
 	// own, and Parent points at the timer that caused the send, not the send.
 	sentAt := make(map[uint64]Time, total)
 	for _, e := range r.sends {
-		sentAt[e.Event.Payload.(seqMsg).N] = e.At
+		sentAt[seqN(e.Event.Data)] = e.At
 	}
 
 	var sum Time
 	minD, maxD := Time(math.MaxInt64), Time(math.MinInt64)
 	for _, d := range r.delivers {
-		n := d.Event.Payload.(seqMsg).N
+		n := seqN(d.Event.Data)
 		at, ok := sentAt[n]
 		if !ok {
 			t.Fatalf("delivery of seq %d has no matching send", n)
@@ -342,7 +329,7 @@ func TestFIFOModePreservesOrder(t *testing.T) {
 
 	last := -1
 	for i, d := range r.delivers {
-		n := int(d.Event.Payload.(seqMsg).N)
+		n := int(seqN(d.Event.Data))
 		if n <= last {
 			t.Fatalf("out of order at position %d: seq %d after %d", i, n, last)
 		}
@@ -358,7 +345,7 @@ func TestReorderingModeActuallyReorders(t *testing.T) {
 
 	inversions, last := 0, -1
 	for _, d := range r.delivers {
-		n := int(d.Event.Payload.(seqMsg).N)
+		n := int(seqN(d.Event.Data))
 		if n <= last {
 			inversions++
 		}
@@ -513,17 +500,17 @@ func TestResetConnectionDropsInFlight(t *testing.T) {
 		if id == 0 {
 			return effectHandler{
 				onRestart: func(c *Ctx) {
-					c.Send(1, testMsg{N: 1}) // arrives t=10, reset at t=5 kills it
+					c.Send(1, msg(1)) // arrives t=10, reset at t=5 kills it
 					c.SetTimer("again", 20)
 				},
 				onTimer: func(c *Ctx, _ string) {
-					c.Send(1, testMsg{N: 2}) // sent after the reset, must arrive
+					c.Send(1, msg(2)) // sent after the reset, must arrive
 				},
 			}
 		}
 		return effectHandler{
-			onMessage: func(_ *Ctx, _ int, m Message) {
-				got = append(got, m.(testMsg).N)
+			onMessage: func(_ *Ctx, _ int, m []byte) {
+				got = append(got, msgN(m))
 			},
 		}
 	}
@@ -549,7 +536,7 @@ type oneShot struct {
 	got []int64
 }
 
-func (n *oneShot) OnMessage(_ *Ctx, _ int, m Message) { n.got = append(n.got, m.(testMsg).N) }
+func (n *oneShot) OnMessage(_ *Ctx, _ int, m []byte) { n.got = append(n.got, msgN(m)) }
 
 // after reordering is turned off, a new message must not pass one that
 // is still in flight
@@ -560,10 +547,10 @@ func TestFIFOAfterReorderingOff(t *testing.T) {
 	s := New(cfg, []int{0, 1}, stable(made, func(int) *oneShot { return &oneShot{} }))
 	s.Start()
 
-	s.send(1, 0, testMsg{N: 1}) // lands at 100
+	s.send(1, 0, msg(1)) // lands at 100
 	s.network.setReordering(1, 0, false)
 	s.network.link(1, 0).delay = Constant{D: 5}
-	s.send(1, 0, testMsg{N: 2}) // would land at 5
+	s.send(1, 0, msg(2)) // would land at 5
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}

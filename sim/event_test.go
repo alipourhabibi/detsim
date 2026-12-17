@@ -20,7 +20,7 @@ func (n *timerOrder) OnTimer(_ *Ctx, name string) {
 	n.names = append(n.names, name)
 }
 
-func (n *timerOrder) OnMessage(*Ctx, int, Message) {}
+func (n *timerOrder) OnMessage(*Ctx, int, []byte) {}
 
 // Two events at the same instant must pop in Seq order, always. If this ever
 // depends on heap internals, every run becomes irreproducible.
@@ -68,10 +68,10 @@ func (n *parentProbe) OnRestart(ctx *Ctx) {
 }
 
 func (n *parentProbe) OnTimer(ctx *Ctx, _ string) {
-	ctx.Send(n.peer, testMsg{N: 1})
+	ctx.Send(n.peer, msg(1))
 }
 
-func (n *parentProbe) OnMessage(*Ctx, int, Message) {}
+func (n *parentProbe) OnMessage(*Ctx, int, []byte) {}
 
 // Event.Parent links an event to the one whose handler caused it, so a trace
 // can be read as a causal tree.

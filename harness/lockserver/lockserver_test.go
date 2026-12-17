@@ -11,7 +11,7 @@ import (
 func TestCrashedClientIsNotAHolder(t *testing.T) {
 	c := Build(sim.Config{Seed: 1, MaxEvents: 100_000}, 2, 100, 300)
 	c.Sim.Start()
-	for c.Sim.Now() < 4000 && len(c.Holders()) == 0 {
+	for c.Sim.Now() < sim.Time(4*sim.Second) && len(c.Holders()) == 0 {
 		if err := c.Sim.Step(1); err != nil {
 			t.Fatal(err)
 		}

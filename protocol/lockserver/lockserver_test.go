@@ -55,3 +55,18 @@ func TestAttemptsDontRepeatAfterRestart(t *testing.T) {
 		t.Fatalf("attempt after restart is %d, before it was %d", c.Attempt(), first)
 	}
 }
+
+// every message reads back as what was written, including a big incarnation
+func TestMessageRoundTrip(t *testing.T) {
+	for _, m := range []Msg{Acquire{Attempt: 2<<32 | 5}, Granted{Attempt: 1}, Release{Attempt: 1<<32 - 1}} {
+		got, err := Decode(Encode(m))
+		if err != nil || got != m {
+			t.Fatalf("Decode(Encode(%v)) = %v, %v", m, got, err)
+		}
+	}
+	for _, bad := range []string{"Acquire", "Acquire#1", "Acquire#x.1", "Grab#1.1", "Acquire#4294967296.0"} {
+		if _, err := Decode([]byte(bad)); err == nil {
+			t.Fatalf("Decode(%q) did not fail", bad)
+		}
+	}
+}

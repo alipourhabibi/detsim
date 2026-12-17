@@ -59,10 +59,10 @@ func (n *senderAt) OnRestart(ctx *Ctx) {
 }
 
 func (n *senderAt) OnTimer(ctx *Ctx, _ string) {
-	ctx.Send(n.peer, testMsg{N: 1})
+	ctx.Send(n.peer, msg(1))
 }
 
-func (n *senderAt) OnMessage(*Ctx, int, Message) {}
+func (n *senderAt) OnMessage(*Ctx, int, []byte) {}
 
 func TestStaleEpochEventIsDropped(t *testing.T) {
 	s := New(delayedConfig(1, 100), []int{0, 1},
@@ -224,8 +224,8 @@ func TestDeferredEventKeepsParent(t *testing.T) {
 // a count
 func TestMermaidKeepsBroadcastArrows(t *testing.T) {
 	tr := NewTrace(TraceHashEvents, KeepAll)
-	tr.Record(Event{At: 10, Seq: 1, Kind: EvDeliver, Source: 0, Target: 1, Payload: testMsg{N: 1}})
-	tr.Record(Event{At: 10, Seq: 2, Kind: EvDeliver, Source: 0, Target: 2, Payload: testMsg{N: 1}})
+	tr.Record(Event{At: 10, Seq: 1, Kind: EvDeliver, Source: 0, Target: 1, Data: msg(1)})
+	tr.Record(Event{At: 10, Seq: 2, Kind: EvDeliver, Source: 0, Target: 2, Data: msg(1)})
 	var b strings.Builder
 	if err := tr.Mermaid(&b, []int{0, 1, 2}, MermaidOpts{}); err != nil {
 		t.Fatal(err)
@@ -239,7 +239,7 @@ func TestMermaidKeepsBroadcastArrows(t *testing.T) {
 func TestMermaidCollapsesRetriesOverTime(t *testing.T) {
 	tr := NewTrace(TraceHashEvents, KeepAll)
 	for i := range 3 {
-		tr.Record(Event{At: Time(10 * (i + 1)), Seq: uint64(i + 1), Kind: EvDeliver, Source: 0, Target: 1, Payload: testMsg{N: 1}})
+		tr.Record(Event{At: Time(10 * (i + 1)), Seq: uint64(i + 1), Kind: EvDeliver, Source: 0, Target: 1, Data: msg(1)})
 	}
 	var b strings.Builder
 	if err := tr.Mermaid(&b, []int{0, 1}, MermaidOpts{}); err != nil {
@@ -271,7 +271,7 @@ func TestMermaidSpanClosesWhenTimerFires(t *testing.T) {
 // faults belong to no node, so they must not show up in node 0's lane
 func TestLanesFaultNotInNodeZero(t *testing.T) {
 	tr := NewTrace(TraceHashEvents, KeepAll)
-	tr.Record(Event{At: 10, Seq: 1, Kind: EvFault, Target: -1, Source: -1, Payload: NewPauseFault(1, 5)})
+	tr.Record(Event{At: 10, Seq: 1, Kind: EvFault, Target: -1, Source: -1, Fault: NewPauseFault(1, 5)})
 	var b strings.Builder
 	if err := tr.Lanes(&b, []int{0, 1}); err != nil {
 		t.Fatal(err)

@@ -18,7 +18,7 @@ func (n *timerCount) OnTimer(*Ctx, string) {
 	n.fires++
 }
 
-func (n *timerCount) OnMessage(*Ctx, int, Message) {}
+func (n *timerCount) OnMessage(*Ctx, int, []byte) {}
 
 func TestSetTimerResetsRatherThanStacks(t *testing.T) {
 	made := map[int]*timerCount{}
@@ -55,7 +55,7 @@ func (n *cancelProbe) OnTimer(ctx *Ctx, name string) {
 	}
 }
 
-func (n *cancelProbe) OnMessage(*Ctx, int, Message) {}
+func (n *cancelProbe) OnMessage(*Ctx, int, []byte) {}
 
 // CancelTimer bumps the token so a pending fire goes stale.
 func TestCancelTimerPreventsFire(t *testing.T) {
@@ -89,7 +89,7 @@ func (n *armOnceThenCount) OnTimer(*Ctx, string) {
 	n.fires++
 }
 
-func (n *armOnceThenCount) OnMessage(*Ctx, int, Message) {}
+func (n *armOnceThenCount) OnMessage(*Ctx, int, []byte) {}
 
 // // Timers set before a crash do not fire after the restart.
 func TestTimersDoNotSurviveCrash(t *testing.T) {
@@ -141,10 +141,10 @@ func (n *ctxSaver) OnRestart(ctx *Ctx) {
 }
 
 func (n *ctxSaver) OnTimer(*Ctx, string) {
-	n.saved.Send(1, testMsg{N: 1}) // dead Ctx from a previous callback
+	n.saved.Send(1, msg(1)) // dead Ctx from a previous callback
 }
 
-func (n *ctxSaver) OnMessage(*Ctx, int, Message) {}
+func (n *ctxSaver) OnMessage(*Ctx, int, []byte) {}
 
 // A saved Ctx would otherwise write effects into whatever buffer is current,
 // which means one node's send landing in another node's turn. The generation
@@ -175,7 +175,7 @@ func (n *ctxKeeper) OnRestart(ctx *Ctx) {
 
 func (n *ctxKeeper) OnTimer(ctx *Ctx, _ string) { n.saved = ctx }
 
-func (n *ctxKeeper) OnMessage(*Ctx, int, Message) {}
+func (n *ctxKeeper) OnMessage(*Ctx, int, []byte) {}
 
 // a saved Ctx must panic after its callback, even if no other event ran
 func TestCtxPanicsAfterCallbackReturns(t *testing.T) {
@@ -218,11 +218,11 @@ type crasher struct {
 	after bool // ran past the Crash call
 }
 
-func (n *crasher) OnMessage(ctx *Ctx, from int, _ Message) {
+func (n *crasher) OnMessage(ctx *Ctx, from int, _ []byte) {
 	ctx.Put("a", []byte{1})
 	ctx.Sync()
 	ctx.Put("b", []byte{1}) // not synced: the crash loses it
-	ctx.Send(from, testMsg{N: 7})
+	ctx.Send(from, msg(7))
 	ctx.Crash(50)
 	n.after = true
 	ctx.Put("c", []byte{1})
@@ -233,7 +233,7 @@ type counter struct {
 	got int
 }
 
-func (n *counter) OnMessage(*Ctx, int, Message) { n.got++ }
+func (n *counter) OnMessage(*Ctx, int, []byte) { n.got++ }
 
 // what the callback did before Crash still happens, then the node crashes:
 // synced writes stay, unsynced ones are lost, sends are on the wire, and the
@@ -248,7 +248,7 @@ func TestCrashInsideCallback(t *testing.T) {
 		return peer
 	})
 	s.Start()
-	s.send(1, 0, testMsg{N: 1})
+	s.send(1, 0, msg(1))
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
 	}

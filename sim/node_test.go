@@ -21,8 +21,8 @@ func (n *bootRecorder) OnRestart(ctx *Ctx) {
 	ctx.Sync()
 }
 
-func (n *bootRecorder) OnMessage(*Ctx, int, Message) {}
-func (n *bootRecorder) OnTimer(*Ctx, string)         {}
+func (n *bootRecorder) OnMessage(*Ctx, int, []byte) {}
+func (n *bootRecorder) OnTimer(*Ctx, string)        {}
 
 func TestStoreIsUsableFromFirstBoot(t *testing.T) {
 	made := map[int]*bootRecorder{}
@@ -72,7 +72,7 @@ func (twoPhaseWriter) OnTimer(ctx *Ctx, _ string) {
 	ctx.Put("dirty", []byte("b")) // never synced
 }
 
-func (twoPhaseWriter) OnMessage(*Ctx, int, Message) {}
+func (twoPhaseWriter) OnMessage(*Ctx, int, []byte) {}
 
 func TestCrashLosesUnsyncedWrites(t *testing.T) {
 	s := New(testConfig(1), []int{0, 1},
@@ -196,11 +196,11 @@ func (n *pingOnTimer) OnRestart(ctx *Ctx) {
 }
 
 func (n *pingOnTimer) OnTimer(ctx *Ctx, name string) {
-	ctx.Send(n.peer, testMsg{N: 1})
+	ctx.Send(n.peer, msg(1))
 	ctx.SetTimer(name, 10)
 }
 
-func (n *pingOnTimer) OnMessage(*Ctx, int, Message) {
+func (n *pingOnTimer) OnMessage(*Ctx, int, []byte) {
 	n.received++
 }
 
@@ -313,8 +313,8 @@ func (n *randRecorder) OnRestart(ctx *Ctx) {
 	n.draws = append(n.draws, ctx.Rand().Int64N(1<<40))
 }
 
-func (n *randRecorder) OnMessage(*Ctx, int, Message) {}
-func (n *randRecorder) OnTimer(*Ctx, string)         {}
+func (n *randRecorder) OnMessage(*Ctx, int, []byte) {}
+func (n *randRecorder) OnTimer(*Ctx, string)        {}
 
 func TestRestartReseedsAndKeepsOneStream(t *testing.T) {
 	made := map[int]*randRecorder{}
@@ -351,8 +351,8 @@ type selfRand struct {
 func (n *selfRand) OnRestart(ctx *Ctx) {
 	n.draw = ctx.Rand().Int64N(1 << 40)
 }
-func (n *selfRand) OnMessage(*Ctx, int, Message) {}
-func (n *selfRand) OnTimer(*Ctx, string)         {}
+func (n *selfRand) OnMessage(*Ctx, int, []byte) {}
+func (n *selfRand) OnTimer(*Ctx, string)        {}
 
 // Dense ids hide id/index confusion, since there they're equal. {5,7,9} catches
 // it across streams, links and rules.
@@ -388,10 +388,10 @@ func TestNonDenseNodeIDs(t *testing.T) {
 type selfSender struct{}
 
 func (selfSender) OnRestart(ctx *Ctx) {
-	ctx.Send(ctx.Self(), testMsg{N: 1})
+	ctx.Send(ctx.Self(), msg(1))
 }
-func (selfSender) OnMessage(*Ctx, int, Message) {}
-func (selfSender) OnTimer(*Ctx, string)         {}
+func (selfSender) OnMessage(*Ctx, int, []byte) {}
+func (selfSender) OnTimer(*Ctx, string)        {}
 
 func TestSelfSendPanics(t *testing.T) {
 	s := New(testConfig(1), []int{0, 1},
@@ -507,12 +507,12 @@ func (n *counterSender) OnRestart(ctx *Ctx) {
 
 func (n *counterSender) OnTimer(ctx *Ctx, name string) {
 	n.next++
-	ctx.Send(n.peer, testMsg{N: n.next})
+	ctx.Send(n.peer, msg(n.next))
 	ctx.SetTimer(name, 10)
 }
 
-func (n *counterSender) OnMessage(_ *Ctx, _ int, msg Message) {
-	n.got = append(n.got, msg.(testMsg).N)
+func (n *counterSender) OnMessage(_ *Ctx, _ int, msg []byte) {
+	n.got = append(n.got, msgN(msg))
 }
 
 // node 0 is paused, node 1 keeps sending. a message that lands exactly at

@@ -13,7 +13,8 @@ package lockserver
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
+	"strconv"
+	"strings"
 
 	"github.com/alipourhabibi/detsim/faults"
 )
@@ -68,43 +69,42 @@ func (m Release) String() string {
 	return "Release#" + AttemptString(m.Attempt)
 }
 
+// Msg is Acquire, Granted or Release.
 type Msg interface {
-	HashInto(w io.Writer)
-	Equal(other any) bool
+	String() string
 }
 
-func writeTagged(w io.Writer, tag byte, n uint64) {
-	var buf [9]byte
-	buf[0] = tag
-	binary.LittleEndian.PutUint64(buf[1:], n)
-	w.Write(buf[:])
+// Encode gives a message's wire form. It is the String form, like
+// Acquire#2.5, so a trace shows it as it is.
+func Encode(m Msg) []byte {
+	return []byte(m.String())
 }
 
-func (m Acquire) HashInto(w io.Writer) {
-	writeTagged(w, 'a', m.Attempt)
-}
-
-func (m Acquire) Equal(o any) bool {
-	x, ok := o.(Acquire)
-	return ok && x == m
-}
-
-func (m Granted) HashInto(w io.Writer) {
-	writeTagged(w, 'g', m.Attempt)
-}
-
-func (m Granted) Equal(o any) bool {
-	x, ok := o.(Granted)
-	return ok && x == m
-}
-
-func (m Release) HashInto(w io.Writer) {
-	writeTagged(w, 'r', m.Attempt)
-}
-
-func (m Release) Equal(o any) bool {
-	x, ok := o.(Release)
-	return ok && x == m
+// Decode reads what Encode wrote.
+func Decode(b []byte) (Msg, error) {
+	kind, attempt, ok := strings.Cut(string(b), "#")
+	if !ok {
+		return nil, fmt.Errorf("lockserver: bad message %q", b)
+	}
+	inc, count, ok := strings.Cut(attempt, ".")
+	if !ok {
+		return nil, fmt.Errorf("lockserver: bad attempt in %q", b)
+	}
+	i, err1 := strconv.ParseUint(inc, 10, 32)
+	n, err2 := strconv.ParseUint(count, 10, 32)
+	if err1 != nil || err2 != nil {
+		return nil, fmt.Errorf("lockserver: bad attempt in %q", b)
+	}
+	a := i<<32 | n
+	switch kind {
+	case "Acquire":
+		return Acquire{Attempt: a}, nil
+	case "Granted":
+		return Granted{Attempt: a}, nil
+	case "Release":
+		return Release{Attempt: a}, nil
+	}
+	return nil, fmt.Errorf("lockserver: unknown message %q", b)
 }
 
 type Transport interface {

@@ -65,7 +65,7 @@ func TestPlanApplySchedulesEverything(t *testing.T) {
 			if e.Kind != EnEvent || e.Event.Kind != EvFault {
 				continue
 			}
-			if e.Event.At == want.At && want.Fault.Equal(e.Event.Payload) {
+			if e.Event.At == want.At && want.Fault.Equal(e.Event.Fault) {
 				found = true
 				break
 			}

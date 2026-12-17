@@ -2,13 +2,13 @@ package pingpong
 
 import (
 	"encoding/binary"
-	"fmt"
 	"io"
 
 	"github.com/alipourhabibi/detsim/protocol/pingpong"
 	"github.com/alipourhabibi/detsim/sim"
 )
 
+// Interval is the tick period in milliseconds.
 const (
 	Interval = 50
 )
@@ -18,7 +18,7 @@ type transport struct {
 }
 
 func (t *transport) Send(to int, msg pingpong.Ball) {
-	t.turn.Ctx().Send(to, msg)
+	t.turn.Ctx().Send(to, pingpong.Encode(msg))
 }
 
 type driver struct {
@@ -37,7 +37,7 @@ func (d *driver) StateDigest(_ *sim.Ctx, w io.Writer) {
 func (d *driver) OnRestart(ctx *sim.Ctx) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
-	ctx.SetTimer("tick", sim.Duration(d.node.Interval))
+	ctx.SetTimer("tick", sim.Duration(d.node.Interval)*sim.Millisecond)
 	d.node.Start()
 }
 
@@ -45,17 +45,17 @@ func (d *driver) OnTimer(ctx *sim.Ctx, name string) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 	if d.node.OnTick() {
-		ctx.SetTimer(name, sim.Duration(d.node.Interval))
+		ctx.SetTimer(name, sim.Duration(d.node.Interval)*sim.Millisecond)
 	}
 }
 
-func (d *driver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
+func (d *driver) OnMessage(ctx *sim.Ctx, from int, data []byte) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
-	ballMsg, ok := msg.(pingpong.Ball)
-	if !ok {
-		panic(fmt.Sprintf("harness: got %T, want pingpong.Ball", msg))
+	ballMsg, err := pingpong.Decode(data)
+	if err != nil {
+		panic(err)
 	}
 
 	if ballMsg.IsPing {

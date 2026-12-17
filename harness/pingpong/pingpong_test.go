@@ -19,7 +19,7 @@ func TestDeterministicSameProcess(t *testing.T) {
 			Seed:          seed,
 			MaxEvents:     1_000_000,
 			TraceLevel:    sim.TraceHashEventsAndState,
-			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20}},
+			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 		}
 		s := NewPingPong(config, 0, 1, 200)
 		s.Start()
@@ -89,7 +89,7 @@ func TestSeedsDiverge(t *testing.T) {
 			Seed:          seed,
 			MaxEvents:     1_000_000,
 			TraceLevel:    sim.TraceHashEventsAndState,
-			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20}},
+			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 		}
 		s := NewPingPong(config, 0, 1, 200)
 		s.Start()
@@ -126,14 +126,14 @@ func TestVirtualTimeIsFree(t *testing.T) {
 	if raceOn {
 		t.Skip("wall time means nothing under -race, it is 5-10x slower")
 	}
-	const simHour = sim.Time(60 * 60 * 1000)
+	const simHour = sim.Time(60 * 60 * sim.Second)
 	const rounds = 60_000 // ~60ms per round ≈ one simulated hour
 
 	config := sim.Config{
 		Seed:          100,
 		MaxEvents:     10_000_000,
 		TraceLevel:    sim.TraceHashEventsAndState,
-		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20}},
+		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 	}
 	s := NewPingPong(config, 0, 1, rounds)
 	s.Start()
@@ -151,5 +151,5 @@ func TestVirtualTimeIsFree(t *testing.T) {
 	if elapsed > 5*time.Second {
 		t.Fatalf("simulated hour took %v wall time", elapsed)
 	}
-	t.Logf("%d events over %d ms simulated in %v", s.EventCount(), simHour, elapsed)
+	t.Logf("%d events over %d us simulated in %v", s.EventCount(), simHour, elapsed)
 }

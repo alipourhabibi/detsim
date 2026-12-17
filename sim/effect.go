@@ -42,7 +42,7 @@ func (e Effect) String() string {
 	case EfSetTimer:
 		return fmt.Sprintf("setTimer %q after=%d", e.Name, e.After)
 	case EfSend:
-		return fmt.Sprintf("send ->%d %v", e.To, e.Msg)
+		return fmt.Sprintf("send ->%d %s", e.To, FormatData(e.Data))
 	case EfDelete:
 		return fmt.Sprintf("delete %q", e.Key)
 	default:
@@ -53,7 +53,7 @@ func (e Effect) String() string {
 type Effect struct {
 	Kind  EffectKind
 	To    int
-	Msg   Message
+	Data  []byte // EfSend: the body, already copied
 	Name  string
 	After Duration
 	Key   string

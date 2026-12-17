@@ -1,8 +1,9 @@
 package maslave
 
 import (
-	"encoding/binary"
-	"io"
+	"fmt"
+	"strconv"
+	"strings"
 )
 
 const TickTimer = "tick"
@@ -28,38 +29,34 @@ type Ping struct {
 	Round uint64
 }
 
-func (t Ping) HashInto(w io.Writer) {
-	var buf [9]byte
-	buf[0] = 'p'
-	binary.LittleEndian.PutUint64(buf[1:], t.Round)
-	w.Write(buf[:])
-}
-
-func (t Ping) Equal(other any) bool {
-	o, ok := other.(Ping)
-	if !ok {
-		return false
-	}
-	return t.Round == o.Round
-}
-
 type Pong struct {
 	Round uint64
 }
 
-func (t Pong) HashInto(w io.Writer) {
-	var buf [9]byte
-	buf[0] = 'o'
-	binary.LittleEndian.PutUint64(buf[1:], t.Round)
-	w.Write(buf[:])
+// Encode gives a Ping or Pong's wire form: "ping 3" or "pong 3".
+func Encode(msg any) []byte {
+	switch m := msg.(type) {
+	case Ping:
+		return strconv.AppendUint([]byte("ping "), m.Round, 10)
+	case Pong:
+		return strconv.AppendUint([]byte("pong "), m.Round, 10)
+	}
+	panic(fmt.Sprintf("maslave: cannot encode %T", msg))
 }
 
-func (t Pong) Equal(other any) bool {
-	o, ok := other.(Pong)
-	if !ok {
-		return false
+// Decode reads what Encode wrote.
+func Decode(data []byte) (any, error) {
+	kind, round, _ := strings.Cut(string(data), " ")
+	n, err := strconv.ParseUint(round, 10, 64)
+	if err == nil {
+		switch kind {
+		case "ping":
+			return Ping{Round: n}, nil
+		case "pong":
+			return Pong{Round: n}, nil
+		}
 	}
-	return t.Round == o.Round
+	return nil, fmt.Errorf("maslave: bad message %q", data)
 }
 
 type Node struct {

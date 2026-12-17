@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"strings"
@@ -111,8 +112,11 @@ func eventsEqual(x, y Event) bool {
 		x.Epoch != y.Epoch || x.Token != y.Token || x.Name != y.Name {
 		return false
 	}
-	if x.Payload == nil || y.Payload == nil {
-		return x.Payload == nil && y.Payload == nil
+	if !bytes.Equal(x.Data, y.Data) {
+		return false
 	}
-	return x.Payload.Equal(y.Payload)
+	if x.Fault == nil || y.Fault == nil {
+		return x.Fault == nil && y.Fault == nil
+	}
+	return x.Fault.Equal(y.Fault)
 }
