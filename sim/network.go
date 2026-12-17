@@ -136,6 +136,7 @@ type RuleID uint64
 // walked in order and the last match wins, so an allow rule can be added
 // later. A rule is sets of machine names, so it is data.
 type rule struct {
+	kind     string // partition, isolate or block, for World
 	id       RuleID
 	from, to map[sys.Addr]bool
 	both     bool // also to -> from
@@ -240,15 +241,15 @@ func (n *Network) addRule(r rule) RuleID {
 }
 
 func (n *Network) partition(a, b []sys.Addr) RuleID {
-	return n.addRule(rule{from: set(a), to: set(b), both: true})
+	return n.addRule(rule{kind: "partition", from: set(a), to: set(b), both: true})
 }
 
 func (n *Network) block(from, to []sys.Addr) RuleID {
-	return n.addRule(rule{from: set(from), to: set(to)})
+	return n.addRule(rule{kind: "block", from: set(from), to: set(to)})
 }
 
 func (n *Network) isolate(m sys.Addr) RuleID {
-	return n.addRule(rule{any: m})
+	return n.addRule(rule{kind: "isolate", any: m})
 }
 
 // heal removes one rule, or with 0 every rule and every overlay, so each link

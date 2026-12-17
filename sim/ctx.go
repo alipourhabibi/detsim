@@ -272,9 +272,13 @@ func (c *ctx) Exit(code int) {
 // exitHere stops the callback for Exit. It is no error.
 type exitHere struct{}
 
-// Not built yet. Each arrives in its own commit of the new design.
-
-func (c *ctx) Note(event, object, detail string) { panic("sim: Note not implemented") }
+// Note shows what happens inside a program. It is a record at once, not an
+// effect, so a note made just before a fault still shows, and it is outside
+// the hash, so adding one never changes a run.
+func (c *ctx) Note(event, object, detail string) {
+	c.check()
+	c.sim.emit(Record{Kind: RecNote, Proc: c.p.ident, Name: event, Object: object, Detail: detail})
+}
 
 // view is the read-only sys.View that StateString, AppendDigest and Inspect
 // get. State is read after the turn's effects are applied, so there is
