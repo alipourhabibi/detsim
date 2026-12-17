@@ -107,12 +107,12 @@ type checker struct {
 
 // swarm draws the weather for one seed. Some seeds get a calm network, some
 // get a storm. Same seed, same weather.
-func (c *checker) swarm(seed uint64) (sim.NetworkConfig, hunt.PlanConfig) {
+func (c *checker) swarm(seed uint64) (sim.LinkConfig, hunt.PlanConfig) {
 	r := sim.NewStream(seed, sim.StreamSwarm)
 	ms := func(n int64) sim.Duration { return sim.Duration(n) * sim.Millisecond }
 	weight := func() int { return int(r.Int64N(2) * (1 + r.Int64N(6))) } // off half the time
 
-	net := sim.NetworkConfig{
+	net := sim.LinkConfig{
 		Delay:   sim.DelaySpec{Kind: sim.DelayUniform, Base: ms(1 + r.Int64N(4)), Spread: ms(1 + r.Int64N(20))},
 		LossPPM: uint32(r.Int64N(50_000)), // up to 5 percent
 	}
@@ -139,18 +139,25 @@ func (c *checker) swarm(seed uint64) (sim.NetworkConfig, hunt.PlanConfig) {
 }
 
 func (c *checker) simConfig(seed uint64) sim.Config {
-	net, _ := c.swarm(seed)
 	return sim.Config{
-		Seed:          seed,
-		MaxEvents:     200_000,
-		StateRecs:     true, // for the coverage count
-		NetworkConfig: net,
+		Seed:      seed,
+		MaxEvents: 200_000,
+		StateRecs: true, // for the coverage count
 	}
 }
 
 func (c *checker) createPlan(s uint64, r sim.Rand) *hunt.Plan {
 	_, cfg := c.swarm(s)
-	return hunt.GeneratePlan(cfg, c.nodes, s, r)
+	p := hunt.GeneratePlan(cfg, c.nodes, s, r)
+	c.setup(s, p)
+	return p
+}
+
+// setup gives a plan its world: the seed's network, the server and the
+// clients. A plan from the corpus has none, so it gets it here too.
+func (c *checker) setup(s uint64, p *hunt.Plan) {
+	net, _ := c.swarm(s)
+	p.Setup = append([]sim.Input{sim.Link{From: "*", To: "*", Config: net}}, lockharness.Setup(clients)...)
 }
 
 // run is one cluster with what watches it.
@@ -177,7 +184,6 @@ func (c *checker) newRun(s uint64, record bool) *run {
 func (c *checker) build(s uint64, p *hunt.Plan, record bool) (*sim.Sim, *run) {
 	r := c.newRun(s, record)
 	p.Apply(r.Sim)
-	r.Sim.Start()
 	return r.Sim, r
 }
 
@@ -204,7 +210,7 @@ func runErr(err error) failure {
 	switch {
 	case errors.Is(err, sim.ErrMaxEvents):
 		return failure{"livelock", err}
-	case errors.Is(err, sim.ErrHandlerPanic), errors.Is(err, sim.ErrFaultPanic):
+	case errors.Is(err, sim.ErrProgramFault), errors.Is(err, sim.ErrHarnessPanic):
 		return failure{"panic", err}
 	case errors.As(err, &inv):
 		return failure{"invariant", err}
@@ -324,8 +330,8 @@ func (c *checker) report(s uint64, plan *hunt.Plan, cl *run, err error) {
 	fmt.Fprintf(w, "\nseed %d\n%s\n\n", s, err)
 
 	fmt.Fprintf(w, "schedule (%d faults):\n", plan.Len())
-	for _, f := range plan.Faults {
-		fmt.Fprintf(w, "t=%-6d %s\n", f.At, f.Fault)
+	for _, f := range plan.Inputs {
+		fmt.Fprintf(w, "t=%-8d %s\n", f.At, f.In)
 	}
 	for _, name := range plan.Buggify {
 		fmt.Fprintf(w, "buggify  %s\n", name)
@@ -514,6 +520,7 @@ func (c *checker) rerunCorpus() int {
 		if plan == nil {
 			plan = c.createPlan(e.Seed, sim.NewStream(e.Seed, sim.StreamFault))
 		}
+		c.setup(e.Seed, plan)
 		if err := c.check(c.build(e.Seed, plan, false)); err != nil {
 			fmt.Printf("  seed %d still fails: %v\n", e.Seed, err)
 			failed = append(failed, e.Seed)

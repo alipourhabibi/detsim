@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 var ErrCorpusVersion = errors.New("sim: corpus version mismatch")
@@ -79,8 +80,11 @@ func SaveCorpus(w io.Writer, header string, entries []SeedEntry) error {
 			fmt.Fprintln(bw, "\tplan empty")
 		}
 		if e.Plan != nil {
-			for _, f := range e.Plan.Faults {
-				fmt.Fprintf(bw, "\tt=%d %s\n", f.At, f.Fault)
+			for _, f := range e.Plan.Inputs {
+				fmt.Fprintf(bw, "\tt=%d %s\n", f.At, f.In)
+			}
+			for _, sk := range e.Plan.Skew {
+				fmt.Fprintf(bw, "\tskew %s %d\n", sk.Machine, sk.Skew)
 			}
 			for _, name := range e.Plan.Buggify {
 				fmt.Fprintf(bw, "\tbuggify %s\n", name)
@@ -191,6 +195,15 @@ func (p *Plan) addLine(text string) error {
 		p.Buggify = append(p.Buggify, name)
 		return nil
 	}
+	if rest, ok := strings.CutPrefix(text, "skew "); ok {
+		m, n, _ := strings.Cut(rest, " ")
+		sk, err := strconv.ParseInt(n, 10, 64)
+		if err != nil {
+			return fmt.Errorf("%q has a bad skew", text)
+		}
+		p.Skew = append(p.Skew, Skew{sys.Addr(m), sim.Duration(sk)})
+		return nil
+	}
 	at, rest, ok := strings.Cut(strings.TrimPrefix(text, "t="), " ")
 	if !ok || !strings.HasPrefix(text, "t=") {
 		return fmt.Errorf("%q is not a plan line", text)
@@ -199,10 +212,10 @@ func (p *Plan) addLine(text string) error {
 	if err != nil {
 		return fmt.Errorf("%q has a bad time", text)
 	}
-	f, err := sim.ParseFault(rest)
+	in, err := sim.ParseInput(rest)
 	if err != nil {
 		return err
 	}
-	p.Faults = append(p.Faults, Scheduled{At: sim.Time(t), Fault: f})
+	p.Inputs = append(p.Inputs, Scheduled{At: sim.Time(t), In: in})
 	return nil
 }

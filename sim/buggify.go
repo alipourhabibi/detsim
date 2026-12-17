@@ -27,17 +27,6 @@ func (s *Sim) buggify(node sys.Addr, name string) bool {
 }
 
 // setBuggify turns on the points the Plan chose. Called by Plan.Apply.
-// SetBuggify replaces the set of buggify points that are on. Call it before
-// Start, or the first OnStart misses them.
-func (s *Sim) SetBuggify(names []string) {
-	if s.started {
-		panic("sim: SetBuggify after Start: buggify would miss the first OnStart")
-	}
-	clear(s.buggifyOn)
-	for _, n := range names {
-		s.buggifyOn[n] = true
-	}
-}
 
 // BuggifyCount is how often one point was reached and how often it fired.
 type BuggifyCount struct {

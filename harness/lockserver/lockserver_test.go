@@ -10,7 +10,7 @@ import (
 // driver still says Holding
 func TestCrashedClientIsNotAHolder(t *testing.T) {
 	c := Build(sim.Config{Seed: 1, MaxEvents: 100_000}, 2, 100, 300)
-	c.Sim.Start()
+	c.Start()
 	for c.Sim.Now() < sim.Time(4*sim.Second) && len(c.Holders()) == 0 {
 		if err := c.Sim.Step(1); err != nil {
 			t.Fatal(err)
@@ -20,7 +20,7 @@ func TestCrashedClientIsNotAHolder(t *testing.T) {
 	if len(h) != 1 {
 		t.Fatalf("no client got the lock, holders %v", h)
 	}
-	c.Sim.InjectFault(sim.NewCrashFault(h[0], false, 0))
+	c.Sim.Submit(c.Sim.Now(), sim.Crash{Machine: h[0]})
 	if err := c.Sim.Step(1); err != nil {
 		t.Fatal(err)
 	}

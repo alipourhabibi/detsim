@@ -29,11 +29,11 @@ func (n *timerOrder) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 // depends on heap internals, every run becomes irreproducible.
 func TestSameInstantResolvesBySeq(t *testing.T) {
 	made := map[sys.Addr]*timerOrder{}
-	s := New(testConfig(1), ids(0),
+	s := newSim(testConfig(1), ids(0),
 		stable(made, func(sys.Addr) *timerOrder {
 			return &timerOrder{arm: []string{"a", "b", "c"}}
 		}))
-	s.Start()
+	start(s)
 
 	if err := s.RunUntil(50); err != nil {
 		t.Fatal(err)
@@ -48,8 +48,8 @@ func TestSameInstantResolvesBySeq(t *testing.T) {
 
 // push panics rather than silently scheduling in the past.
 func TestScheduleInThePastPanics(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1), noop)
+	start(s)
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
 	}
@@ -79,10 +79,10 @@ func (n *parentProbe) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 // Event.Parent links an event to the one whose handler caused it, so a trace
 // can be read as a causal tree.
 func TestParentLinksToCausingEvent(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), func(id sys.Addr) sys.Program {
+	s := newSim(testConfig(1), ids(0, 1), func(id sys.Addr) sys.Program {
 		return &parentProbe{peer: other(id)}
 	})
-	s.Start()
+	start(s)
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
 	}

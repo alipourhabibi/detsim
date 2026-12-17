@@ -117,7 +117,7 @@ func (c *ctx) Send(to sys.Addr, data []byte) {
 	if to == c.self {
 		panic(fmt.Sprintf("sim: %s sent to itself", to))
 	}
-	if _, ok := c.sim.index[to]; !ok {
+	if _, ok := c.sim.machines[to]; !ok && to != sys.Outside {
 		panic(fmt.Sprintf("sim: %s sent to unknown address %s", c.self, to))
 	}
 	c.out.buf = append(c.out.buf, Effect{Kind: EfSend, To: to, Data: bytes.Clone(data)})

@@ -1,7 +1,6 @@
 package sim
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"testing"
@@ -19,11 +18,80 @@ func msgN(b []byte) int64 {
 	return int64(binary.LittleEndian.Uint64(b))
 }
 
-func testConfig(seed uint64) Config {
-	return Config{
+// tcfg is a Config plus the network every link of a test run gets. A nil
+// net is a perfect network with no delay, which most tests want.
+type tcfg struct {
+	Config
+	net *LinkConfig
+}
+
+func testConfig(seed uint64) tcfg {
+	return tcfg{Config: Config{
 		Seed:      seed,
 		MaxEvents: 100_000,
 		Observers: []Observer{&recorder{}},
+	}}
+}
+
+// NodeFactory builds a machine's program from its name, as tests did before
+// the Loader.
+type NodeFactory func(id sys.Addr) sys.Program
+
+// factoryLoader loads image m with the factory for machine m.
+type factoryLoader struct {
+	def NodeFactory
+	per map[sys.Addr]NodeFactory
+}
+
+func (l factoryLoader) Load(image string, _ []byte) (sys.Program, error) {
+	m := sys.Addr(image)
+	if f, ok := l.per[m]; ok {
+		return f(m), nil
+	}
+	if l.def == nil {
+		return nil, fmt.Errorf("no such image: %s", image)
+	}
+	return l.def(m), nil
+}
+
+type testOpt func(*factoryLoader)
+
+// withFactory gives machine id its own factory.
+func withFactory(id sys.Addr, f NodeFactory) testOpt {
+	return func(l *factoryLoader) { l.per[id] = f }
+}
+
+// newSim builds a Sim with one link config for every link and a machine per
+// name, all booted at time 0 with the machine's name as their image.
+func newSim(cfg tcfg, machines []sys.Addr, f NodeFactory, opts ...testOpt) *Sim {
+	l := factoryLoader{def: f, per: map[sys.Addr]NodeFactory{}}
+	for _, o := range opts {
+		o(&l)
+	}
+	cfg.Loader = l
+	s := New(cfg.Config)
+	net := LinkConfig{}
+	if cfg.net != nil {
+		net = *cfg.net
+	}
+	s.Submit(0, Link{From: "*", To: "*", Config: net})
+	for _, m := range machines {
+		s.Submit(0, Boot{Name: m, Image: string(m)})
+	}
+	return s
+}
+
+// start runs the setup inputs and every OnStart at time 0, as Start did. An
+// error stays in the Sim, so the next run call returns it.
+func start(s *Sim) {
+	for {
+		e, ok := s.queue.Peek()
+		if !ok || e.At != 0 || (e.Kind != EvInput && e.Kind != EvStart) {
+			return
+		}
+		if _, err := s.run(); err != nil {
+			return
+		}
 	}
 }
 
@@ -47,23 +115,15 @@ func stable[T sys.Program](made map[sys.Addr]T, mk func(id sys.Addr) T) NodeFact
 	}
 }
 
-func hashOf(h Hashable) string {
-	var b bytes.Buffer
-	h.HashInto(&b)
-	return b.String()
-}
-
 func droppedFor(s *Sim, reason string) int {
 	return len(recs(s).filter(func(r Record) bool {
 		return r.Kind == RecDropped && r.Detail == reason
 	}))
 }
 
-func delayedConfig(seed uint64, d Duration) Config {
+func delayedConfig(seed uint64, d Duration) tcfg {
 	cfg := testConfig(seed)
-	cfg.NetworkConfig = NetworkConfig{
-		Delay: DelaySpec{Kind: DelayConstant, Base: d},
-	}
+	cfg.net = &LinkConfig{Delay: DelaySpec{Kind: DelayConstant, Base: d}}
 	return cfg
 }
 

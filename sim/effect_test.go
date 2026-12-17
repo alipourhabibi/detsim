@@ -24,9 +24,9 @@ func (n *cancelThenSet) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 func TestCancelThenSetLeavesTimerArmed(t *testing.T) {
 	made := map[sys.Addr]*cancelThenSet{}
-	s := New(testConfig(1), ids(0),
+	s := newSim(testConfig(1), ids(0),
 		stable(made, func(sys.Addr) *cancelThenSet { return &cancelThenSet{} }))
-	s.Start()
+	start(s)
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestCancelThenSetLeavesTimerArmed(t *testing.T) {
 func TestCancelAfterSetInTheSameTurn(t *testing.T) {
 	fired := 0
 
-	s := New(testConfig(1), ids(0),
+	s := newSim(testConfig(1), ids(0),
 		func(id sys.Addr) sys.Program {
 			return effectHandler{
 				onRestart: func(c sys.Ctx) {
@@ -50,7 +50,7 @@ func TestCancelAfterSetInTheSameTurn(t *testing.T) {
 				onTimer: func(c sys.Ctx, name string) { fired++ },
 			}
 		})
-	s.Start()
+	start(s)
 
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
@@ -94,14 +94,14 @@ func TestEffectsApplyInEmissionOrder(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := New(testConfig(1), ids(0, 1),
+			s := newSim(testConfig(1), ids(0, 1),
 				func(id sys.Addr) sys.Program {
 					if id == n(0) {
 						return &orderedEffects{peer: n(1), sendFirst: tc.sendFirst}
 					}
 					return noopProgram{}
 				})
-			s.Start()
+			start(s)
 			if err := s.RunUntil(100); err != nil {
 				t.Fatal(err)
 			}
@@ -146,9 +146,9 @@ func (n *bufferReuser) OnTimer(sys.Ctx, string)             {}
 // Put clones. A handler reusing a buffer would otherwise corrupt an earlier
 // write, and that corruption would be schedule-dependent.
 func TestPutClonesValue(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		func(sys.Addr) sys.Program { return &bufferReuser{} })
-	s.Start()
+	start(s)
 
 	v, ok := s.Get(n(0), "k")
 	if !ok {

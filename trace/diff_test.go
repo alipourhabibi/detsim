@@ -12,14 +12,12 @@ import (
 func run(t *testing.T, seed uint64, obs ...sim.Observer) *sim.Sim {
 	t.Helper()
 	s := pingpong.NewPingPong(sim.Config{
-		Seed:          seed,
-		MaxEvents:     100_000,
-		HashState:     true,
-		StateRecs:     true,
-		Observers:     obs,
-		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
-	}, 0, 1, 50)
-	s.Start()
+		Seed:      seed,
+		MaxEvents: 100_000,
+		HashState: true,
+		StateRecs: true,
+		Observers: obs,
+	}, sim.LinkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}}, 0, 1, 50)
 	if err := s.RunUntilQuiescent(); err != nil {
 		t.Fatal(err)
 	}

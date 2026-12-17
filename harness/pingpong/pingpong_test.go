@@ -16,13 +16,11 @@ import (
 func TestDeterministicSameProcess(t *testing.T) {
 	run := func(seed uint64) (uint64, uint64, uint64) {
 		config := sim.Config{
-			Seed:          seed,
-			MaxEvents:     1_000_000,
-			HashState:     true,
-			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
+			Seed:      seed,
+			MaxEvents: 1_000_000,
+			HashState: true,
 		}
-		s := NewPingPong(config, 0, 1, 200)
-		s.Start()
+		s := NewPingPong(config, jitter, 0, 1, 200)
 		if err := s.RunUntilQuiescent(); err != nil {
 			t.Fatalf("run failed: %v", err)
 		}
@@ -86,13 +84,11 @@ func TestDeterministicFreshProcess(t *testing.T) {
 func TestSeedsDiverge(t *testing.T) {
 	run := func(seed uint64) (uint64, uint64) {
 		config := sim.Config{
-			Seed:          seed,
-			MaxEvents:     1_000_000,
-			HashState:     true,
-			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
+			Seed:      seed,
+			MaxEvents: 1_000_000,
+			HashState: true,
 		}
-		s := NewPingPong(config, 0, 1, 200)
-		s.Start()
+		s := NewPingPong(config, jitter, 0, 1, 200)
 		if err := s.RunUntilQuiescent(); err != nil {
 			t.Fatalf("run failed: %v", err)
 		}
@@ -130,13 +126,11 @@ func TestVirtualTimeIsFree(t *testing.T) {
 	const rounds = 60_000 // ~60ms per round ≈ one simulated hour
 
 	config := sim.Config{
-		Seed:          100,
-		MaxEvents:     10_000_000,
-		HashState:     true,
-		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
+		Seed:      100,
+		MaxEvents: 10_000_000,
+		HashState: true,
 	}
-	s := NewPingPong(config, 0, 1, rounds)
-	s.Start()
+	s := NewPingPong(config, jitter, 0, 1, rounds)
 
 	start := time.Now()
 	if err := s.RunUntil(simHour); err != nil {
@@ -153,3 +147,6 @@ func TestVirtualTimeIsFree(t *testing.T) {
 	}
 	t.Logf("%d events over %d us simulated in %v", s.EventCount(), simHour, elapsed)
 }
+
+// jitter makes the seed matter: every message gets a delay in [0, 20ms).
+var jitter = sim.LinkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}}

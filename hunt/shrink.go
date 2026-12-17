@@ -17,9 +17,9 @@ func Shrink(p *Plan, stillFails func(*Plan) bool) *Plan {
 
 	best := p
 
-	for i := len(best.Faults) - 1; i >= 0; i-- {
+	for i := len(best.Inputs) - 1; i >= 0; i-- {
 		candidate := best.Clone()
-		candidate.Faults = slices.Delete(candidate.Faults, i, i+1)
+		candidate.Inputs = slices.Delete(candidate.Inputs, i, i+1)
 		if stillFails(candidate) {
 			best = candidate
 		}
@@ -34,14 +34,14 @@ func Shrink(p *Plan, stillFails func(*Plan) bool) *Plan {
 	}
 
 	// Then make the numbers small, so downtime=487 reads as downtime=1.
-	for i := range best.Faults {
+	for i := range best.Inputs {
 		for {
-			f, ok := sim.Halve(best.Faults[i].Fault)
+			f, ok := halve(best.Inputs[i].In)
 			if !ok {
 				break
 			}
 			candidate := best.Clone()
-			candidate.Faults[i].Fault = f
+			candidate.Inputs[i].In = f
 			if !stillFails(candidate) {
 				break
 			}
@@ -62,4 +62,35 @@ func ShrinkToFixpoint(p *Plan, stillFails func(*Plan) bool) *Plan {
 		}
 		p = next
 	}
+}
+
+// halve cuts the number in an input in half. false when it is already 1, or
+// the input has no number.
+func halve(in sim.Input) (sim.Input, bool) {
+	switch in := in.(type) {
+	case sim.Crash:
+		if in.Downtime <= 1 { // 0 means stay down, that is not a smaller crash
+			return nil, false
+		}
+		in.Downtime /= 2
+		return in, true
+	case sim.Pause:
+		if in.Duration <= 1 {
+			return nil, false
+		}
+		in.Duration /= 2
+		return in, true
+	case sim.Degrade:
+		if in.Loss != nil && *in.Loss > 1 {
+			half := *in.Loss / 2
+			in.Loss = &half
+			return in, true
+		}
+		if in.Dup != nil && *in.Dup > 1 {
+			half := *in.Dup / 2
+			in.Dup = &half
+			return in, true
+		}
+	}
+	return nil, false
 }

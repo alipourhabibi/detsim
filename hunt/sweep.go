@@ -34,8 +34,8 @@ func (f *Failure[T]) String() string {
 // so the same sweep would give a different answer each run. The full list is
 // for the saving the failed one.
 //
-// build must return a Sim that is not started. Sweep starts it, so the caller
-// cannot get the order wrong: the plan is applied before Start. record is false
+// build must return a Sim with nothing submitted. Sweep applies the plan, so
+// the caller cannot get the order wrong: Buggify before the setup. record is false
 // while sweeping: only pass or fail matters there, so build should attach no
 // recorder. The lowest failing seed runs once more with record true, so
 // Failure.Sim and Failure.Ctx have the whole story.
@@ -74,7 +74,6 @@ func Sweep[T any](
 				plan := gen(seed, r)
 				s, ctx := build(seed, false)
 				plan.Apply(s)
-				s.Start()
 				if err := check(s, ctx); err != nil {
 					fails <- &Failure[T]{
 						Seed: seed,
@@ -115,7 +114,6 @@ func Sweep[T any](
 		// Again, with the trace kept, for the report.
 		best.Sim, best.Ctx = build(best.Seed, true)
 		best.Plan.Apply(best.Sim)
-		best.Sim.Start()
 		if err := check(best.Sim, best.Ctx); err != nil {
 			best.Err = err
 		} else {

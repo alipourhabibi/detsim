@@ -29,6 +29,31 @@ func testConfig(seed uint64) sim.Config {
 
 func noop(sys.Addr) sys.Program { return noopProgram{} }
 
+// loader loads image m with f(m).
+type loader func(sys.Addr) sys.Program
+
+func (l loader) Load(image string, _ []byte) (sys.Program, error) { return l(sys.Addr(image)), nil }
+
+// newSim builds a Sim whose machines run f, and submits their setup: a
+// perfect network with no delay, and a Boot per machine with its name as the
+// image.
+func newSim(cfg sim.Config, machines []sys.Addr, f func(sys.Addr) sys.Program) *sim.Sim {
+	cfg.Loader = loader(f)
+	s := sim.New(cfg)
+	for _, in := range setup(machines) {
+		s.Submit(0, in)
+	}
+	return s
+}
+
+func setup(machines []sys.Addr) []sim.Input {
+	out := []sim.Input{sim.Link{From: "*", To: "*"}}
+	for _, m := range machines {
+		out = append(out, sim.Boot{Name: m, Image: string(m)})
+	}
+	return out
+}
+
 // noopProgram does nothing.
 type noopProgram struct{}
 

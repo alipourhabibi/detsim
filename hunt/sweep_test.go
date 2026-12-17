@@ -13,7 +13,7 @@ import (
 var fakeErr = errors.New("fake failure")
 
 func trivialBuild(seed uint64, _ bool) (*sim.Sim, uint64) {
-	return sim.New(testConfig(seed), ids(0, 1), noop), seed
+	return newSim(testConfig(seed), ids(0, 1), noop), seed
 }
 
 // recorded is a run's seed and, when it was recorded, its records.
@@ -37,7 +37,7 @@ func realBuild(seed uint64, record bool) (*sim.Sim, recorded) {
 		r.rec = trace.NewRecorder(trace.KeepAll)
 		cfg.Observers = []sim.Observer{r.rec}
 	}
-	s := sim.New(cfg, ids(0, 1),
+	s := newSim(cfg, ids(0, 1),
 		func(id sys.Addr) sys.Program { return &pingOnTimer{peer: other(id)} })
 	return s, r
 }

@@ -27,9 +27,9 @@ func (n *bootRecorder) OnTimer(sys.Ctx, string)             {}
 
 func TestStoreIsUsableFromFirstBoot(t *testing.T) {
 	made := map[sys.Addr]*bootRecorder{}
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		stable(made, func(sys.Addr) *bootRecorder { return &bootRecorder{} }))
-	s.Start()
+	start(s)
 
 	v, ok := s.Get(n(0), "k")
 	if !ok || string(v) != "v1" {
@@ -39,11 +39,11 @@ func TestStoreIsUsableFromFirstBoot(t *testing.T) {
 
 func TestDurableStateSurvivesRestart(t *testing.T) {
 	made := map[sys.Addr]*bootRecorder{}
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		stable(made, func(sys.Addr) *bootRecorder { return &bootRecorder{} }))
-	s.Start()
+	start(s)
 
-	s.InjectFault(NewCrashFault(n(0), false, 100)) // down, back up at t=100
+	s.Submit(s.Now(), Crash{Machine: n(0), Downtime: 100}) // down, back up at t=100
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
@@ -76,9 +76,9 @@ func (twoPhaseWriter) OnTimer(ctx sys.Ctx, _ string) {
 func (twoPhaseWriter) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 func TestCrashLosesUnsyncedWrites(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		func(sys.Addr) sys.Program { return twoPhaseWriter{} })
-	s.Start()
+	start(s)
 
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
@@ -87,7 +87,7 @@ func TestCrashLosesUnsyncedWrites(t *testing.T) {
 		t.Fatal("setup: unsynced write never landed")
 	}
 
-	s.InjectFault(NewCrashFault(n(0), false, 0)) // stays down
+	s.Submit(s.Now(), Crash{Machine: n(0), Downtime: 0}) // stays down
 	if err := s.RunUntil(30); err != nil {
 		t.Fatal(err)
 	}
@@ -101,14 +101,15 @@ func TestCrashLosesUnsyncedWrites(t *testing.T) {
 }
 
 func TestWipeDiskLosesEverything(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		func(sys.Addr) sys.Program { return twoPhaseWriter{} })
-	s.Start()
+	start(s)
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
 	}
 
-	s.InjectFault(NewCrashFault(n(0), true, 0)) // WipeDisk
+	s.Submit(s.Now(), Crash{Machine: n(0)})
+	s.Submit(s.Now(), VolumeWipe{Name: "n0"}) // the disk died too
 	if err := s.RunUntil(30); err != nil {
 		t.Fatal(err)
 	}
@@ -119,10 +120,10 @@ func TestWipeDiskLosesEverything(t *testing.T) {
 }
 
 func TestPauseResumesAutomatically(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1), noop)
+	start(s)
 
-	s.InjectFault(NewPauseFault(n(0), 100))
+	s.Submit(s.Now(), Pause{Machine: n(0), Duration: 100})
 	if err := s.Step(1); err != nil { // apply the pause
 		t.Fatal(err)
 	}
@@ -146,10 +147,10 @@ func TestPauseResumesAutomatically(t *testing.T) {
 }
 
 func TestStaleResumeDoesNotCancelLaterPause(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1), noop)
+	start(s)
 
-	s.InjectFault(NewPauseFault(n(0), 100)) // token 1, resume scheduled for t=100
+	s.Submit(s.Now(), Pause{Machine: n(0), Duration: 100}) // token 1, resume scheduled for t=100
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +158,7 @@ func TestStaleResumeDoesNotCancelLaterPause(t *testing.T) {
 	if err := s.RunUntil(50); err != nil {
 		t.Fatal(err)
 	}
-	s.InjectFault(NewResumeFault(n(0))) // unconditional; token 1 now spent
+	s.Submit(s.Now(), Resume{Machine: n(0)}) // unconditional; token 1 now spent
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +166,7 @@ func TestStaleResumeDoesNotCancelLaterPause(t *testing.T) {
 		t.Fatalf("manual resume failed: status=%v", got)
 	}
 
-	s.InjectFault(NewPauseFault(n(0), 500)) // token 2, resume for t=550
+	s.Submit(s.Now(), Pause{Machine: n(0), Duration: 500}) // token 2, resume for t=550
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
@@ -205,18 +206,18 @@ func (n *pingOnTimer) OnMessage(sys.Ctx, sys.Addr, []byte) {
 
 func TestPausedNodeDefersThenReceivesBurst(t *testing.T) {
 	made := map[sys.Addr]*pingOnTimer{}
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		stable(made, func(id sys.Addr) *pingOnTimer {
 			return &pingOnTimer{peer: other(id)}
 		}))
-	s.Start()
+	start(s)
 
 	if err := s.RunUntil(50); err != nil {
 		t.Fatal(err)
 	}
 	before := made[n(0)].received
 
-	s.InjectFault(NewPauseFault(n(0), 100))
+	s.Submit(s.Now(), Pause{Machine: n(0), Duration: 100})
 	if err := s.RunUntil(140); err != nil {
 		t.Fatal(err)
 	}
@@ -234,10 +235,10 @@ func TestPausedNodeDefersThenReceivesBurst(t *testing.T) {
 }
 
 func TestSecondCrashDoesNotStrandPendingRestart(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1), noop)
+	start(s)
 
-	s.InjectFault(NewCrashFault(n(0), false, 100)) // restart scheduled for t=100
+	s.Submit(s.Now(), Crash{Machine: n(0), Downtime: 100}) // restart scheduled for t=100
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +246,7 @@ func TestSecondCrashDoesNotStrandPendingRestart(t *testing.T) {
 		t.Fatalf("status = %v, want Crashed", got)
 	}
 
-	s.InjectFault(NewCrashFault(n(0), false, 0)) // crash again while down
+	s.Submit(s.Now(), Crash{Machine: n(0), Downtime: 0}) // crash again while down
 	if err := s.Step(1); err != nil {
 		t.Fatal(err)
 	}
@@ -261,11 +262,11 @@ func TestSecondCrashDoesNotStrandPendingRestart(t *testing.T) {
 
 func TestRestartFaultRunsFullRestartPath(t *testing.T) {
 	made := map[sys.Addr]*bootRecorder{}
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		stable(made, func(sys.Addr) *bootRecorder { return &bootRecorder{} }))
-	s.Start()
+	start(s)
 
-	s.InjectFault(NewCrashFault(n(0), false, 0)) // stays down
+	s.Submit(s.Now(), Crash{Machine: n(0), Downtime: 0}) // stays down
 	if err := s.RunUntil(10); err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +274,7 @@ func TestRestartFaultRunsFullRestartPath(t *testing.T) {
 		t.Fatalf("status = %v, want Crashed", got)
 	}
 
-	s.InjectFault(NewRestartFault(n(0)))
+	s.Submit(s.Now(), Restart{Machine: n(0)})
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)
 	}
@@ -287,10 +288,10 @@ func TestRestartFaultRunsFullRestartPath(t *testing.T) {
 }
 
 func TestRestartOfHealthyNodeIsTracedNotFatal(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1), noop)
+	start(s)
 
-	s.InjectFault(NewRestartFault(n(0))) // node 0 is up
+	s.Submit(s.Now(), Restart{Machine: n(0)}) // node 0 is up
 	if err := s.RunUntil(10); err != nil {
 		t.Fatal(err)
 	}
@@ -298,9 +299,9 @@ func TestRestartOfHealthyNodeIsTracedNotFatal(t *testing.T) {
 		t.Fatalf("status = %v, want Healthy", got)
 	}
 
-	dropped := recs(s).filter(func(r Record) bool { return r.Kind == RecDropped })
-	if len(dropped) == 0 {
-		t.Fatal("restart of a healthy node left no trace entry")
+	// Refused, with a record
+	if got := droppedOrRefused(s, "not down"); got != 1 {
+		t.Fatalf("restart of a healthy node left %d refused records, want 1", got)
 	}
 }
 
@@ -317,14 +318,14 @@ func (n *randRecorder) OnTimer(sys.Ctx, string)             {}
 
 func TestRestartReseedsAndKeepsOneStream(t *testing.T) {
 	made := map[sys.Addr]*randRecorder{}
-	s := New(testConfig(7), ids(0, 1),
+	s := newSim(testConfig(7), ids(0, 1),
 		stable(made, func(_ sys.Addr) *randRecorder {
 			return &randRecorder{}
 		}))
-	s.Start()
+	start(s)
 
 	for range 3 {
-		s.InjectFault(NewCrashFault(n(0), false, 10))
+		s.Submit(s.Now(), Crash{Machine: n(0), Downtime: 10})
 		if err := s.RunUntil(s.Now() + 50); err != nil {
 			t.Fatal(err)
 		}
@@ -358,9 +359,9 @@ func (n *selfRand) OnTimer(sys.Ctx, string)             {}
 func TestNonDenseNodeIDs(t *testing.T) {
 	machines := ids(5, 7, 9)
 	made := map[sys.Addr]*selfRand{}
-	s := New(testConfig(3), machines,
+	s := newSim(testConfig(3), machines,
 		stable(made, func(sys.Addr) *selfRand { return &selfRand{} }))
-	s.Start()
+	start(s)
 
 	seen := map[int64]sys.Addr{}
 	for _, id := range machines {
@@ -372,14 +373,14 @@ func TestNonDenseNodeIDs(t *testing.T) {
 	}
 
 	s.network.partition(ids(5), ids(7, 9))
-	if s.network.reachable(n(5), n(7), s.Now()) {
+	if s.network.reachable(n(5), n(7)) {
 		t.Error("partition did not block 5->7")
 	}
-	if !s.network.reachable(n(7), n(9), s.Now()) {
+	if !s.network.reachable(n(7), n(9)) {
 		t.Error("partition wrongly blocked 7->9")
 	}
 	s.network.heal(0)
-	if !s.network.reachable(n(5), n(7), s.Now()) {
+	if !s.network.reachable(n(5), n(7)) {
 		t.Error("heal did not restore 5->7")
 	}
 }
@@ -393,11 +394,11 @@ func (selfSender) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 func (selfSender) OnTimer(sys.Ctx, string)             {}
 
 func TestSelfSendPanics(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		func(sys.Addr) sys.Program { return selfSender{} })
-	s.Start()
-	if err := s.RunUntil(1); !errors.Is(err, ErrHandlerPanic) {
-		t.Fatalf("got %v, want ErrHandlerPanic", err)
+	start(s)
+	if err := s.RunUntil(1); !errors.Is(err, ErrProgramFault) {
+		t.Fatalf("got %v, want ErrProgramFault", err)
 	}
 }
 
@@ -405,22 +406,23 @@ func TestFaultScheduleIsDeterministic(t *testing.T) {
 	run := func() (uint64, uint64) {
 		made := map[sys.Addr]*pingOnTimer{}
 		cfg := testConfig(99)
-		cfg.NetworkConfig = NetworkConfig{
-			Delay:          DelaySpec{Kind: DelayUniform, Base: 5, Spread: 20},
-			LossPPM:        50_000,
-			DuplicationPPM: 10_000,
+		cfg.net = &LinkConfig{
+			Delay:   DelaySpec{Kind: DelayUniform, Base: 5, Spread: 20},
+			LossPPM: 50_000,
+			DupPPM:  10_000,
 		}
-		s := New(cfg, ids(0, 1),
+		s := newSim(cfg, ids(0, 1),
 			stable(made, func(id sys.Addr) *pingOnTimer {
 				return &pingOnTimer{peer: other(id)}
 			}))
-		s.Start()
+		start(s)
 
-		s.ScheduleFault(100, NewCrashFault(n(0), false, 50))
-		s.ScheduleFault(300, NewPauseFault(n(1), 100))
-		s.ScheduleFault(500, NewPartitionFault(ids(0), ids(1)))
-		s.ScheduleFault(700, NewHealFault(0))
-		s.ScheduleFault(900, NewCrashFault(n(1), true, 100))
+		s.Submit(100, Crash{Machine: n(0), Downtime: 50})
+		s.Submit(300, Pause{Machine: n(1), Duration: 100})
+		s.Submit(500, Partition{A: ids(0), B: ids(1)})
+		s.Submit(700, Heal{Rule: 0})
+		s.Submit(900, Crash{Machine: n(1), Downtime: 100})
+		s.Submit(900, VolumeWipe{Name: "n1"})
 
 		if err := s.RunUntil(2000); err != nil {
 			t.Fatal(err)
@@ -443,15 +445,15 @@ func TestDifferentSeedsDiverge(t *testing.T) {
 	run := func(seed uint64) uint64 {
 		made := map[sys.Addr]*pingOnTimer{}
 		cfg := testConfig(seed)
-		cfg.NetworkConfig = NetworkConfig{
+		cfg.net = &LinkConfig{
 			Delay:   DelaySpec{Kind: DelayUniform, Base: 5, Spread: 20},
 			LossPPM: 100_000,
 		}
-		s := New(cfg, ids(0, 1),
+		s := newSim(cfg, ids(0, 1),
 			stable(made, func(id sys.Addr) *pingOnTimer {
 				return &pingOnTimer{peer: other(id)}
 			}))
-		s.Start()
+		start(s)
 		if err := s.RunUntil(1000); err != nil {
 			t.Fatal(err)
 		}
@@ -464,7 +466,7 @@ func TestDifferentSeedsDiverge(t *testing.T) {
 }
 
 func TestSyncDoesNotCoverLaterWrites(t *testing.T) {
-	s := New(testConfig(1), ids(0),
+	s := newSim(testConfig(1), ids(0),
 		func(id sys.Addr) sys.Program {
 			return effectHandler{
 				onRestart: func(c sys.Ctx) {
@@ -474,10 +476,10 @@ func TestSyncDoesNotCoverLaterWrites(t *testing.T) {
 				},
 			}
 		})
-	s.Start()
+	start(s)
 
 	// Crash without a wipe: everything written since the last Sync is lost.
-	s.InjectFault(NewCrashFault(n(0), false, 0)) // stays down
+	s.Submit(s.Now(), Crash{Machine: n(0), Downtime: 0}) // stays down
 	if err := s.RunUntilQuiescent(); err != nil {
 		t.Fatal(err)
 	}
@@ -518,19 +520,19 @@ func (n *counterSender) OnMessage(_ sys.Ctx, _ sys.Addr, msg []byte) {
 // resume time must not be delivered before the ones that waited.
 func TestResumeKeepsLinkFIFO(t *testing.T) {
 	made := map[sys.Addr]*counterSender{}
-	s := New(delayedConfig(1, 10), ids(0, 1),
+	s := newSim(delayedConfig(1, 10), ids(0, 1),
 		stable(made, func(id sys.Addr) *counterSender {
 			if id == n(0) {
 				return &counterSender{}
 			}
 			return &counterSender{peer: n(0)}
 		}))
-	s.Start()
+	start(s)
 
 	if err := s.RunUntil(50); err != nil {
 		t.Fatal(err)
 	}
-	s.InjectFault(NewPauseFault(n(0), 100)) // send at 140 lands at 150, the resume time
+	s.Submit(s.Now(), Pause{Machine: n(0), Duration: 100}) // send at 140 lands at 150, the resume time
 	if err := s.RunUntil(300); err != nil {
 		t.Fatal(err)
 	}

@@ -30,13 +30,11 @@ func TestMasterPingerDeterminism(t *testing.T) {
 
 		// trace level so the hash means something, jitter so the seed does
 		config := sim.Config{
-			Seed:          seed,
-			MaxEvents:     1_000_000,
-			HashState:     true,
-			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
+			Seed:      seed,
+			MaxEvents: 1_000_000,
+			HashState: true,
 		}
-		s := NewMasterSlavePinger(config, masterID, slaveIDs())
-		s.Start()
+		s := NewMasterSlavePinger(config, jitter, masterID, slaveIDs())
 		if err := s.RunUntil(endTime); err != nil {
 			t.Fatalf("seed %d: run failed: %v", seed, err)
 		}
@@ -98,3 +96,6 @@ func TestMasterPingerDeterminism(t *testing.T) {
 			seed, a.hash, a.events, a.round, a.pingsSent, a.pongsReceived, a.slavePings)
 	}
 }
+
+// jitter makes the seed matter: every message gets a delay in [0, 20ms).
+var jitter = sim.LinkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}}

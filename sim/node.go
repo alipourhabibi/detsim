@@ -73,12 +73,13 @@ func (s Status) String() string {
 	return fmt.Sprintf("Status Unknown(%d)", uint8(s))
 }
 
+// node is a machine with its one root process.
 type node struct {
 	id      sys.Addr // the machine name, which is also its root's address
+	boot    Boot     // what every restart runs again
 	status  Status
 	handler sys.Program
 	storage Store
-	factory NodeFactory // kept for restart build
 	clock   nodeClock
 
 	// incarnation is the boot count: 1 on first boot, +1 on every restart. It
@@ -100,18 +101,18 @@ type node struct {
 	// original Seq preserved, so relative order is exactly what it was.
 	deferred []Event
 
-	resumeAt   Time
 	pauseToken uint64
 }
 
-func newNode(id sys.Addr, f NodeFactory, st Store) *node {
+func newNode(b Boot, st Store) *node {
 	return &node{
-		id:          id,
-		factory:     f,
+		id:          b.Name,
+		boot:        b,
 		timers:      map[string]uint64{},
 		storage:     st,
+		clock:       nodeClock{offset: b.Skew},
 		incarnation: 1,
-		ident:       identity(id, 1),
+		ident:       identity(b.Name, 1),
 	}
 }
 
@@ -121,10 +122,7 @@ func identity(machine sys.Addr, incarnation uint64) string {
 	return string(machine) + "@" + strconv.FormatUint(incarnation, 10)
 }
 
-// NodeFactory builds a node's program from scratch. It is called once at Start
-// and again at each restart.
-type NodeFactory func(id sys.Addr) sys.Program
-
+// nodeClock is a machine's clock: sim time plus a fixed offset from its Boot.
 type nodeClock struct {
 	offset Duration // fixed disagreement with sim time
 }
@@ -133,42 +131,27 @@ func (c nodeClock) now(simNow Time) Time {
 	return simNow.Add(c.offset)
 }
 
-type crashResult struct {
-	Crashed bool // false if it was already down
-	Wiped   bool
-	Lost    int // unsynced keys thrown away by the rollback
-}
-
-// bump epoch, drop handler, optionally wipe
-func (n *node) crash(wipeDisk bool) crashResult {
+// crash bumps the epoch, drops the program and its timers, and rolls back
+// unsynced writes. It returns the events that waited on a pause, and how
+// many keys the rollback lost. false if the machine was already down.
+func (n *node) crash() ([]Event, int, bool) {
 	if n.status == Crashed {
-		return crashResult{}
+		return nil, 0, false
 	}
 	n.epoch++
 	n.status = Crashed
 	n.handler = nil
+	held := n.deferred
 	n.deferred = nil
-	n.resumeAt = 0
-
 	clear(n.timers)
-
-	res := crashResult{Crashed: true}
-	if wipeDisk {
-		n.storage.Wipe()
-		res.Wiped = true
-	} else {
-		res.Lost = n.storage.Rollback()
-	}
-	return res
+	return held, n.storage.Rollback(), true
 }
 
-// bump epoch, change status,
-// NOTE: no build yet
-func (n *node) reboot() bool {
+// reboot bumps the epoch and the incarnation. The caller loads the program.
+func (n *node) reboot() {
 	if n.status != Crashed {
-		return false
+		panic(fmt.Sprintf("sim: reboot of %s, which is not down", n.id))
 	}
-
 	n.epoch++
 	if n.epoch%2 != 0 {
 		panic(fmt.Sprintf("sim: node %s epoch %d is odd after restart", n.id, n.epoch))
@@ -176,23 +159,21 @@ func (n *node) reboot() bool {
 	n.incarnation++
 	n.ident = identity(n.id, n.incarnation)
 	n.status = Healthy
-	return true
 }
 
-// freezes the node until `until`
-// return Token identifying this pause.
-// used for scheduled resumes
-func (n *node) pause(until Time) (uint64, bool) {
+// pause freezes the machine and returns a token identifying this pause, for a
+// timed resume. false if it is not up.
+func (n *node) pause() (uint64, bool) {
 	if n.status != Healthy {
-		return 0, false // a crashed node has nothing to freeze
+		return 0, false // a crashed machine has nothing to freeze
 	}
 	n.pauseToken++
 	n.status = Paused
-	n.resumeAt = until
 	return n.pauseToken, true
 }
 
-// returns deferred, clears it
+// resume returns the deferred events and clears them. token 0 resumes any
+// pause; another token only the pause it came from.
 func (n *node) resume(token uint64) ([]Event, bool) {
 	if n.status != Paused {
 		return nil, false
@@ -201,7 +182,6 @@ func (n *node) resume(token uint64) ([]Event, bool) {
 		return nil, false
 	}
 	n.status = Healthy
-	n.resumeAt = 0
 	held := n.deferred
 	n.deferred = nil
 	return held, true
@@ -210,11 +190,4 @@ func (n *node) resume(token uint64) ([]Event, bool) {
 func (n *node) bumpTimer(name string) uint64 {
 	n.timers[name]++
 	return n.timers[name]
-}
-
-func (n *node) build() {
-	if n.factory == nil {
-		panic("sim: node has no factory")
-	}
-	n.handler = n.factory(n.id)
 }

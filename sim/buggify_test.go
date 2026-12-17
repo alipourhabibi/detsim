@@ -9,9 +9,9 @@ import (
 // Not a coin flip each time. The node has to live with the same bad thing over
 // and over, and that is what finds bugs.
 func TestBuggifyFiresEveryVisitWhenOn(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.SetBuggify([]string{"on"})
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1), noop)
+	s.Submit(0, Buggify{Names: []string{"on"}})
+	start(s)
 
 	for range 10 {
 		if !s.buggify(n(0), "on") {

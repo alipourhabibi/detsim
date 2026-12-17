@@ -11,34 +11,63 @@ import (
 	"github.com/alipourhabibi/detsim/sys"
 )
 
-// Scheduled is one fault at one time
+// Scheduled is one input at one time.
 type Scheduled struct {
-	At    sim.Time
-	Fault sim.Fault
+	At sim.Time
+	In sim.Input
 }
 
-// Plan is a complete fault schedule, drawn before the run starts.
+// Skew is one machine's clock offset, for its Boot.
+type Skew struct {
+	Machine sys.Addr
+	Skew    sim.Duration
+}
+
+// Plan is a run's input log before it runs: the world, the buggify points,
+// the clock skews and the faults, drawn before the run starts.
 type Plan struct {
-	Faults  []Scheduled
+	// Setup builds the world: Boot, Link and VolumeCreate inputs at time 0.
+	// The harness gives it; shrinking and the corpus leave it alone.
+	Setup   []sim.Input
 	Buggify []string // buggifies on for this run. Sorted.
+	Skew    []Skew   // replaces the Skew of the Boot for that machine
+	Inputs  []Scheduled
 }
 
+// Apply submits the plan to a Sim that has not run: Buggify first, so OnStart
+// already sees it, then the setup with the skews, then the inputs.
 func (p *Plan) Apply(s *sim.Sim) {
-	s.SetBuggify(p.Buggify)
-	for _, f := range p.Faults {
-		s.ScheduleFault(f.At, f.Fault)
+	if len(p.Buggify) > 0 {
+		s.Submit(0, sim.Buggify{Names: p.Buggify})
+	}
+	for _, in := range p.Setup {
+		if b, ok := in.(sim.Boot); ok {
+			for _, sk := range p.Skew {
+				if sk.Machine == b.Name {
+					b.Skew = sk.Skew
+				}
+			}
+			in = b
+		}
+		s.Submit(0, in)
+	}
+	for _, f := range p.Inputs {
+		s.Submit(f.At, f.In)
 	}
 }
 
 func (p *Plan) Clone() *Plan {
 	return &Plan{
-		Faults:  slices.Clone(p.Faults),
+		Setup:   slices.Clone(p.Setup),
 		Buggify: slices.Clone(p.Buggify),
+		Skew:    slices.Clone(p.Skew),
+		Inputs:  slices.Clone(p.Inputs),
 	}
 }
 
+// Len is how many inputs there are, setup left out.
 func (p *Plan) Len() int {
-	return len(p.Faults)
+	return len(p.Inputs)
 }
 
 func (p *Plan) BuggifyLen() int {
@@ -47,10 +76,12 @@ func (p *Plan) BuggifyLen() int {
 
 func (p *Plan) String() string {
 	var b strings.Builder
-	for _, f := range p.Faults {
-		fmt.Fprintf(&b, "t=%d %s\n", f.At, f.Fault)
+	for _, f := range p.Inputs {
+		fmt.Fprintf(&b, "t=%d %s\n", f.At, f.In)
 	}
-
+	for _, sk := range p.Skew {
+		fmt.Fprintf(&b, "skew         %s %d\n", sk.Machine, sk.Skew)
+	}
 	for _, buggify := range p.Buggify {
 		fmt.Fprintf(&b, "buggify      %s\n", buggify)
 	}
@@ -73,7 +104,11 @@ type PlanConfig struct {
 	MaxDowntime sim.Duration
 	MaxPause    sim.Duration // longest a pause lasts
 	WipeChance  int64        // 1 in N crashes also wipes the disk; 0 means never
-	MaxDropPPM  uint32       // worst loss a drop-link fault can set, in PPM
+
+	// MaxClockSkew sets how far a machine's clock can be from sim time. Each
+	// machine gets a fixed offset in [-MaxClockSkew, MaxClockSkew). 0 is none.
+	MaxClockSkew sim.Duration
+	MaxDropPPM   uint32 // worst loss a drop-link fault can set, in PPM
 
 	// Buggify is every buggify point the protocol has.
 	// A name not in this list can never be turned on.
@@ -121,6 +156,9 @@ func (c PlanConfig) validate() {
 	}
 	if c.MaxPause < 0 {
 		panic(fmt.Sprintf("sim: MaxPause must be >= 0, got %d", c.MaxPause))
+	}
+	if c.MaxClockSkew < 0 {
+		panic(fmt.Sprintf("sim: MaxClockSkew must be >= 0, got %d", c.MaxClockSkew))
 	}
 	if c.WipeChance < 0 {
 		panic(fmt.Sprintf("sim: WipeChance must be >= 0, got %d", c.WipeChance))
@@ -238,6 +276,14 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r sim.Rand) *Pl
 		Buggify: pickBuggify(
 			seed, cfg.Buggify, cfg.BuggifyPercent),
 	}
+	if cfg.MaxClockSkew > 0 {
+		// Own stream, so turning skew on does not move any other draw.
+		cr := sim.NewStream(seed, sim.StreamClock)
+		for _, m := range sorted {
+			sk := sim.Duration(cr.Int64N(2*int64(cfg.MaxClockSkew)) - int64(cfg.MaxClockSkew))
+			p.Skew = append(p.Skew, Skew{m, sk})
+		}
+	}
 
 	// list of nodes and when they come back
 	downUntil := map[sys.Addr]sim.Time{}
@@ -278,8 +324,11 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r sim.Rand) *Pl
 			if o := out(); !o[node] && len(o) >= cfg.MaxDown {
 				continue // crashing an isolated node takes no one new out
 			}
-			p.Faults = append(p.Faults,
-				Scheduled{at, sim.NewCrashFault(node, wipe, downtime)})
+			p.Inputs = append(p.Inputs, Scheduled{at, sim.Crash{Machine: node, Downtime: downtime}})
+			if wipe {
+				// until volumes are named, a machine's volume has its name
+				p.Inputs = append(p.Inputs, Scheduled{at, sim.VolumeWipe{Name: string(node)}})
+			}
 			downUntil[node] = at.Add(downtime)
 
 		case kindPause:
@@ -288,15 +337,14 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r sim.Rand) *Pl
 			if !ok {
 				continue
 			}
-			p.Faults = append(p.Faults,
-				Scheduled{at, sim.NewPauseFault(node, duration)})
+			p.Inputs = append(p.Inputs, Scheduled{at, sim.Pause{Machine: node, Duration: duration}})
 
 		case kindPartition:
 			a, b, ok := splitNodes(r, sorted)
 			if !ok {
 				continue
 			}
-			p.Faults = append(p.Faults, Scheduled{at, sim.NewPartitionFault(a, b)})
+			p.Inputs = append(p.Inputs, Scheduled{at, sim.Partition{A: a, B: b}})
 
 		case kindIsolate:
 			o := out()
@@ -304,7 +352,7 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r sim.Rand) *Pl
 			if !ok || len(o) >= cfg.MaxDown {
 				continue
 			}
-			p.Faults = append(p.Faults, Scheduled{at, sim.NewIsolateFault(node)})
+			p.Inputs = append(p.Inputs, Scheduled{at, sim.Isolate{Machine: node}})
 			isolated[node] = true
 
 		case kindDropLink:
@@ -313,16 +361,16 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r sim.Rand) *Pl
 			if !ok {
 				continue
 			}
-			p.Faults = append(p.Faults,
-				Scheduled{at, sim.NewDropLinkFault(from, to, ppm)})
+			p.Inputs = append(p.Inputs,
+				Scheduled{at, sim.Degrade{From: string(from), To: string(to), Loss: &ppm}})
 
 		case kindHeal:
-			p.Faults = append(p.Faults, Scheduled{at, sim.NewHealFault(0)})
+			p.Inputs = append(p.Inputs, Scheduled{at, sim.Heal{}})
 			clear(isolated)
 		}
 	}
 
-	slices.SortStableFunc(p.Faults, func(x, y Scheduled) int {
+	slices.SortStableFunc(p.Inputs, func(x, y Scheduled) int {
 		return cmp.Compare(x.At, y.At)
 	})
 	return p

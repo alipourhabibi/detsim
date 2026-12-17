@@ -52,8 +52,7 @@ func TestRunModesDoNotEndTheHistory(t *testing.T) {
 			h := NewHistory()
 			cfg := testConfig(1)
 			cfg.Observers = []sim.Observer{h}
-			s := sim.New(cfg, ids(0, 1), noop)
-			s.Start()
+			s := newSim(cfg, ids(0, 1), noop)
 
 			h.Invoke(s.Now(), n(0), "write", 1)
 

@@ -9,21 +9,21 @@ import (
 func TestStreamsAreIndependent(t *testing.T) {
 	delays := func(withExtraFault bool) []Time {
 		cfg := testConfig(5)
-		cfg.NetworkConfig = NetworkConfig{
+		cfg.net = &LinkConfig{
 			Delay: DelaySpec{Kind: DelayUniform, Base: 10, Spread: 50},
 		}
-		s := New(cfg, ids(0, 1),
+		s := newSim(cfg, ids(0, 1),
 			func(id sys.Addr) sys.Program {
 				if id == n(0) {
 					return &pingOnTimer{peer: n(1)}
 				}
 				return noopProgram{}
 			})
-		s.Start()
+		start(s)
 
 		if withExtraFault {
 			// Consumes the fault stream. Must not move the delay stream.
-			s.ScheduleFault(1, NewPauseFault(n(1), 1))
+			s.Submit(1, Pause{Machine: n(1), Duration: 1})
 		}
 		if err := s.RunUntil(200); err != nil {
 			t.Fatal(err)
@@ -54,15 +54,15 @@ func TestStreamsAreIndependent(t *testing.T) {
 func TestPartitionDoesNotShiftLossStream(t *testing.T) {
 	drawsAfter := func(partition bool) int64 {
 		cfg := testConfig(11)
-		cfg.NetworkConfig = NetworkConfig{LossPPM: 300_000}
-		s := New(cfg, ids(0, 1),
+		cfg.net = &LinkConfig{LossPPM: 300_000}
+		s := newSim(cfg, ids(0, 1),
 			func(id sys.Addr) sys.Program {
 				if id == n(0) {
 					return &pingOnTimer{peer: n(1)}
 				}
 				return noopProgram{}
 			})
-		s.Start()
+		start(s)
 		if partition {
 			s.network.partition(ids(0), ids(1))
 		}
@@ -84,7 +84,7 @@ func TestStateFoldOrderIsStable(t *testing.T) {
 	run := func() uint64 {
 		cfg := testConfig(13)
 		cfg.HashState = true
-		s := New(cfg, ids(9, 3, 7, 1),
+		s := newSim(cfg, ids(9, 3, 7, 1),
 			func(id sys.Addr) sys.Program {
 				peer := n(1)
 				if id == n(1) {
@@ -92,7 +92,7 @@ func TestStateFoldOrderIsStable(t *testing.T) {
 				}
 				return &pingOnTimer{peer: peer}
 			})
-		s.Start()
+		start(s)
 		if err := s.RunUntil(200); err != nil {
 			t.Fatal(err)
 		}

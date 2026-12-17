@@ -48,7 +48,7 @@ type sendResult struct {
 // Sim before calling a run mode themselves.
 func setupSend(
 	t *testing.T,
-	nc NetworkConfig,
+	nc LinkConfig,
 	seed uint64,
 	from sys.Addr,
 	to sys.Addr,
@@ -57,20 +57,19 @@ func setupSend(
 ) *Sim {
 	t.Helper()
 
-	cfg := Config{
-		Seed:          seed,
-		MaxEvents:     10_000_000,
-		Observers:     []Observer{&recorder{}},
-		NetworkConfig: nc,
-	}
-	s := New(cfg, []sys.Addr{from, to},
+	cfg := tcfg{Config: Config{
+		Seed:      seed,
+		MaxEvents: 10_000_000,
+		Observers: []Observer{&recorder{}},
+	}, net: &nc}
+	s := newSim(cfg, []sys.Addr{from, to},
 		func(sys.Addr) sys.Program { return &sink{} },
-		WithFactory(from, func(sys.Addr) sys.Program {
+		withFactory(from, func(sys.Addr) sys.Program {
 			return &sender{to: to, count: count, interval: interval}
 		}),
 	)
 
-	s.Start()
+	start(s)
 	return s
 }
 
@@ -87,7 +86,7 @@ func collect(s *Sim, from, to sys.Addr) sendResult {
 	}
 }
 
-func runSend(t *testing.T, nc NetworkConfig, seed uint64, from, to sys.Addr, count uint64, interval Duration) sendResult {
+func runSend(t *testing.T, nc LinkConfig, seed uint64, from, to sys.Addr, count uint64, interval Duration) sendResult {
 	t.Helper()
 	s := setupSend(t, nc, seed, from, to, count, interval)
 	if err := s.RunUntilQuiescent(); err != nil {
@@ -185,7 +184,7 @@ func TestNetworkDropRateMatchesConfig(t *testing.T) {
 		toleranceSigmas = 5.0
 	)
 
-	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay), LossPPM: lossPPM}, 10, from, to, total, interval)
+	r := runSend(t, LinkConfig{Delay: uniformDelay(maxDelay), LossPPM: lossPPM}, 10, from, to, total, interval)
 
 	if len(r.sends) != total {
 		t.Fatalf("sent %d messages, want %d", len(r.sends), total)
@@ -214,7 +213,7 @@ func TestNetworkDuplicationRateMatchesConfig(t *testing.T) {
 		toleranceSigmas = 5.0
 	)
 
-	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay), DuplicationPPM: dupPPM}, 10, from, to, total, interval)
+	r := runSend(t, LinkConfig{Delay: uniformDelay(maxDelay), DupPPM: dupPPM}, 10, from, to, total, interval)
 
 	if len(r.sends) != total {
 		t.Fatalf("sent %d messages, want %d", len(r.sends), total)
@@ -242,7 +241,7 @@ func TestNetworkDelayWithinBounds(t *testing.T) {
 		toleranceSigmas = 5.0
 	)
 
-	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay)}, 10, from, to, total, interval)
+	r := runSend(t, LinkConfig{Delay: uniformDelay(maxDelay)}, 10, from, to, total, interval)
 
 	if len(r.delivers) != len(r.sends) {
 		t.Fatalf("sends %d, delivers %d", len(r.sends), len(r.delivers))
@@ -288,12 +287,12 @@ func TestAsymmetricPartitionBlocksOneDirection(t *testing.T) {
 		total    = 2_000
 		interval = 100
 	)
-	nc := NetworkConfig{Delay: uniformDelay(maxDelay)}
+	nc := LinkConfig{Delay: uniformDelay(maxDelay)}
 
 	// The 2->1 link is blocked in both runs; the runs differ only in which
 	// way the traffic flows.
 	fwdSim := setupSend(t, nc, 10, a, b, total, interval)
-	fwdSim.InjectFault(BlockLinkFault{From: b, To: a})
+	fwdSim.Submit(fwdSim.Now(), Block{From: []sys.Addr{b}, To: []sys.Addr{a}})
 	if err := fwdSim.RunUntilQuiescent(); err != nil {
 		t.Fatalf("forward run failed: %v", err)
 	}
@@ -304,7 +303,7 @@ func TestAsymmetricPartitionBlocksOneDirection(t *testing.T) {
 	}
 
 	revSim := setupSend(t, nc, 10, b, a, total, interval)
-	revSim.InjectFault(BlockLinkFault{From: b, To: a})
+	revSim.Submit(revSim.Now(), Block{From: []sys.Addr{b}, To: []sys.Addr{a}})
 	if err := revSim.RunUntilQuiescent(); err != nil {
 		t.Fatalf("reverse run failed: %v", err)
 	}
@@ -325,7 +324,7 @@ func TestFIFOModePreservesOrder(t *testing.T) {
 
 	// interval << maxDelay, so messages overlap on the wire and the cursor
 	// actually has work to do.
-	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay)}, 7, n(1), n(2), total, 10)
+	r := runSend(t, LinkConfig{Delay: uniformDelay(maxDelay)}, 7, n(1), n(2), total, 10)
 
 	last := -1
 	for i, d := range r.delivers {
@@ -341,7 +340,7 @@ func TestFIFOModePreservesOrder(t *testing.T) {
 func TestReorderingModeActuallyReorders(t *testing.T) {
 	const total, maxDelay = 2_000, 200
 
-	r := runSend(t, NetworkConfig{Delay: uniformDelay(maxDelay), IsReordering: true}, 7, n(1), n(2), total, 10)
+	r := runSend(t, LinkConfig{Delay: uniformDelay(maxDelay), Reorder: true}, 7, n(1), n(2), total, 10)
 
 	inversions, last := 0, -1
 	for _, d := range r.delivers {
@@ -358,7 +357,7 @@ func TestReorderingModeActuallyReorders(t *testing.T) {
 }
 
 func TestUniformSpreadIsAWidth(t *testing.T) {
-	u := Uniform{Base: 20, Spread: 100}
+	u := DelaySpec{Kind: DelayUniform, Base: 20, Spread: 100}
 	r := NewStream(1, 1)
 
 	minSeen, maxSeen := Duration(1<<62), Duration(0)
@@ -381,7 +380,7 @@ func TestUniformSpreadIsAWidth(t *testing.T) {
 }
 
 func TestZeroSpreadIsConstant(t *testing.T) {
-	u := Uniform{Base: 20, Spread: 0}
+	u := DelaySpec{Kind: DelayUniform, Base: 20, Spread: 0}
 	r := NewStream(1, 1)
 	for range 100 {
 		if d := u.Sample(r); d != 20 {
@@ -398,51 +397,50 @@ func TestZeroSpreadIsConstant(t *testing.T) {
 // which would silently make bridge topologies unreachable rather than failing
 // anything.
 func TestBridgeNodeCrossesPartition(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1, 2, 3), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1, 2, 3), noop)
+	start(s)
 
 	s.network.partition(ids(0, 1), ids(2, 3))
 
-	if s.network.reachable(n(0), n(2), s.Now()) {
+	if s.network.reachable(n(0), n(2)) {
 		t.Fatal("setup: partition did not block 0->2")
 	}
 
 	// Allow rule added after the block: 1 <-> 2 becomes the bridge.
-	s.network.addRule(func(from, to sys.Addr, _ Time) bool {
-		return (from == n(1) && to == n(2)) || (from == n(2) && to == n(1))
-	}, false)
+	s.network.rules = append(s.network.rules,
+		rule{id: 99, from: set(ids(1)), to: set(ids(2)), both: true, block: false})
 
-	if !s.network.reachable(n(1), n(2), s.Now()) {
+	if !s.network.reachable(n(1), n(2)) {
 		t.Error("bridge 1->2 blocked; first match is winning")
 	}
-	if !s.network.reachable(n(2), n(1), s.Now()) {
+	if !s.network.reachable(n(2), n(1)) {
 		t.Error("bridge 2->1 blocked")
 	}
-	if s.network.reachable(n(0), n(2), s.Now()) {
+	if s.network.reachable(n(0), n(2)) {
 		t.Error("allow rule leaked to 0->2; the predicate is too broad")
 	}
 }
 
 func TestOverlappingPartitionsHealIndependently(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1, 2, 3), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1, 2, 3), noop)
+	start(s)
 
 	split := s.network.partition(ids(0, 1), ids(2, 3))
 	s.network.isolate(n(3))
 
-	if s.network.reachable(n(0), n(2), s.Now()) {
+	if s.network.reachable(n(0), n(2)) {
 		t.Fatal("setup: partition not applied")
 	}
-	if s.network.reachable(n(2), n(3), s.Now()) {
+	if s.network.reachable(n(2), n(3)) {
 		t.Fatal("setup: isolate not applied")
 	}
 
 	s.network.heal(split)
 
-	if !s.network.reachable(n(0), n(2), s.Now()) {
+	if !s.network.reachable(n(0), n(2)) {
 		t.Error("healing the partition did not restore 0->2")
 	}
-	if s.network.reachable(n(2), n(3), s.Now()) {
+	if s.network.reachable(n(2), n(3)) {
 		t.Error("healing the partition also removed the isolate rule")
 	}
 }
@@ -450,29 +448,29 @@ func TestOverlappingPartitionsHealIndependently(t *testing.T) {
 // A scheduled heal can fire after a reset already cleared its rule. That is
 // normal, not an error.
 func TestHealUnknownRuleIsNoOp(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1), noop)
+	start(s)
 
 	s.network.heal(RuleID(9999)) // never existed
 
-	if !s.network.reachable(n(0), n(1), s.Now()) {
+	if !s.network.reachable(n(0), n(1)) {
 		t.Fatal("healing an unknown rule broke reachability")
 	}
 }
 
 func TestIsolateBlocksBothDirections(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1, 2), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1, 2), noop)
+	start(s)
 
 	s.network.isolate(n(1))
 
-	if s.network.reachable(n(1), n(0), s.Now()) {
+	if s.network.reachable(n(1), n(0)) {
 		t.Error("isolated node can still send")
 	}
-	if s.network.reachable(n(0), n(1), s.Now()) {
+	if s.network.reachable(n(0), n(1)) {
 		t.Error("isolated node can still receive")
 	}
-	if !s.network.reachable(n(0), n(2), s.Now()) {
+	if !s.network.reachable(n(0), n(2)) {
 		t.Error("isolate leaked to an unrelated pair")
 	}
 }
@@ -480,13 +478,13 @@ func TestIsolateBlocksBothDirections(t *testing.T) {
 // resetConnection models a TCP reset: ordering guarantees restart from scratch,
 // so the FIFO cursor must go back to zero.
 func TestResetConnectionClearsFIFOCursor(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.Start()
+	s := newSim(testConfig(1), ids(0, 1), noop)
+	start(s)
 
 	l := s.network.link(n(0), n(1))
 	l.lastArrival = 5000
 
-	s.network.resetConnection(n(0), n(1))
+	s.network.reset(n(0), n(1))
 
 	if l.lastArrival != 0 {
 		t.Fatalf("lastArrival = %d after reset, want 0", l.lastArrival)
@@ -515,9 +513,9 @@ func TestResetConnectionDropsInFlight(t *testing.T) {
 		}
 	}
 
-	s := New(delayedConfig(1, 10), ids(0, 1), factory)
-	s.Start()
-	s.ScheduleFault(5, NewResetConnectionFault(n(0), n(1)))
+	s := newSim(delayedConfig(1, 10), ids(0, 1), factory)
+	start(s)
+	s.Submit(5, Reset{A: n(0), B: n(1)})
 
 	if err := s.RunUntilQuiescent(); err != nil {
 		t.Fatal(err)
@@ -543,13 +541,14 @@ func (n *oneShot) OnMessage(_ sys.Ctx, _ sys.Addr, m []byte) { n.got = append(n.
 func TestFIFOAfterReorderingOff(t *testing.T) {
 	made := map[sys.Addr]*oneShot{}
 	cfg := delayedConfig(1, 100)
-	cfg.NetworkConfig.IsReordering = true
-	s := New(cfg, ids(0, 1), stable(made, func(sys.Addr) *oneShot { return &oneShot{} }))
-	s.Start()
+	cfg.net.Reorder = true
+	s := newSim(cfg, ids(0, 1), stable(made, func(sys.Addr) *oneShot { return &oneShot{} }))
+	start(s)
 
 	s.send(n(1), n(0), msg(1)) // lands at 100
-	s.network.setReordering(n(1), n(0), false)
-	s.network.link(n(1), n(0)).delay = Constant{D: 5}
+	// FIFO again, and fast: the new base is applied as a Link input is
+	s.network.bases = append(s.network.bases,
+		Link{From: "*", To: "*", Config: LinkConfig{Delay: DelaySpec{Base: 5}}})
 	s.send(n(1), n(0), msg(2)) // would land at 5
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)

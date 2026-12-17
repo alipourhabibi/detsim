@@ -22,59 +22,61 @@ func (n *senderAt) OnTimer(ctx sys.Ctx, _ string) {
 func (n *senderAt) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 func TestStaleEpochEventIsDropped(t *testing.T) {
-	s := New(delayedConfig(1, 100), ids(0, 1),
+	s := newSim(delayedConfig(1, 100), ids(0, 1),
 		func(id sys.Addr) sys.Program {
 			if id == n(0) {
 				return &senderAt{peer: n(1), at: 10}
 			}
 			return noopProgram{}
 		})
-	s.Start()
+	start(s)
 
 	// Sent at t=10, arrives t=110. Crash and restart node 1 in between.
-	s.ScheduleFault(20, NewCrashFault(n(1), false, 10))
+	s.Submit(20, Crash{Machine: n(1), Downtime: 10})
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
 
-	if droppedFor(s, "stale epoch") == 0 {
-		t.Fatal("no stale-epoch drop; the restart did not invalidate the " +
+	// The address came back, but the message was for the old process
+	if droppedFor(s, "process gone") == 0 {
+		t.Fatal("no process-gone drop; the restart did not invalidate the " +
 			"in-flight message")
 	}
 }
 
 func TestEventToCrashedNodeIsDropped(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		func(id sys.Addr) sys.Program {
 			if id == n(0) {
 				return &senderAt{peer: n(1), at: 50}
 			}
 			return noopProgram{}
 		})
-	s.Start()
+	start(s)
 
-	s.ScheduleFault(10, NewCrashFault(n(1), false, 0)) // stays down
+	s.Submit(10, Crash{Machine: n(1), Downtime: 0}) // stays down
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
 
-	if droppedFor(s, "node down") == 0 {
-		t.Fatal("message to a crashed node was not dropped with 'node down'")
+	// A down machine has no live process to resolve the address to
+	if droppedFor(s, "no such address") == 0 {
+		t.Fatal("message to a crashed node was not dropped with 'no such address'")
 	}
 }
 
 // Partition forms AFTER the send. The message left, then died on the wire.
 func TestPartitionedInFlightIsDropped(t *testing.T) {
-	s := New(delayedConfig(1, 100), ids(0, 1),
+	s := newSim(delayedConfig(1, 100), ids(0, 1),
 		func(id sys.Addr) sys.Program {
 			if id == n(0) {
 				return &senderAt{peer: n(1), at: 10}
 			}
 			return noopProgram{}
 		})
-	s.Start()
+	start(s)
 
-	s.ScheduleFault(50, NewPartitionFault(ids(0), ids(1))) // sent 10, lands 110
+	s.Submit(50, Partition{A: ids(0), B: ids(1)}) // sent 10, lands 110
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
@@ -90,16 +92,16 @@ func TestPartitionedInFlightIsDropped(t *testing.T) {
 
 // Partition forms BEFORE the send. The message never left.
 func TestUnreachableAtSendIsDropped(t *testing.T) {
-	s := New(delayedConfig(1, 100), ids(0, 1),
+	s := newSim(delayedConfig(1, 100), ids(0, 1),
 		func(id sys.Addr) sys.Program {
 			if id == n(0) {
 				return &senderAt{peer: n(1), at: 50}
 			}
 			return noopProgram{}
 		})
-	s.Start()
+	start(s)
 
-	s.ScheduleFault(10, NewPartitionFault(ids(0), ids(1)))
+	s.Submit(10, Partition{A: ids(0), B: ids(1)})
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}
@@ -122,8 +124,8 @@ func (n namedTimer) OnStart(ctx sys.Ctx) { ctx.SetTimer(n.name, 10) }
 // runs that fire different timers must hash differently
 func TestHashIncludesTimerName(t *testing.T) {
 	hash := func(name string) uint64 {
-		s := New(testConfig(1), ids(0), func(sys.Addr) sys.Program { return namedTimer{name: name} })
-		s.Start()
+		s := newSim(testConfig(1), ids(0), func(sys.Addr) sys.Program { return namedTimer{name: name} })
+		start(s)
 		if err := s.RunUntil(100); err != nil {
 			t.Fatal(err)
 		}
@@ -136,15 +138,13 @@ func TestHashIncludesTimerName(t *testing.T) {
 
 // a restart of a healthy node is dropped, not recorded and then dropped
 func TestRestartOfHealthyNodeTracedOnce(t *testing.T) {
-	s := New(testConfig(1), ids(0), noop)
-	s.Start()
-	s.InjectFault(NewRestartFault(n(0)))
+	s := newSim(testConfig(1), ids(0), noop)
+	start(s)
+	s.Submit(s.Now(), Restart{Machine: n(0)})
 	if err := s.RunUntil(10); err != nil {
 		t.Fatal(err)
 	}
-	ran := recs(s).filter(func(r Record) bool {
-		return r.Kind == RecRestarted || r.Kind == RecHandled
-	})
+	ran := recs(s).filter(func(r Record) bool { return r.Kind == RecRestarted })
 	if len(ran) != 0 {
 		t.Fatalf("restart recorded as run %d times, want 0", len(ran))
 	}
@@ -153,13 +153,13 @@ func TestRestartOfHealthyNodeTracedOnce(t *testing.T) {
 // an event that waited on a paused node keeps the parent that caused it
 func TestDeferredEventKeepsParent(t *testing.T) {
 	made := map[sys.Addr]*pingOnTimer{}
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		stable(made, func(id sys.Addr) *pingOnTimer { return &pingOnTimer{peer: other(id)} }))
-	s.Start()
+	start(s)
 	if err := s.RunUntil(50); err != nil {
 		t.Fatal(err)
 	}
-	s.InjectFault(NewPauseFault(n(0), 100))
+	s.Submit(s.Now(), Pause{Machine: n(0), Duration: 100})
 	if err := s.RunUntil(200); err != nil {
 		t.Fatal(err)
 	}

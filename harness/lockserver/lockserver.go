@@ -236,8 +236,8 @@ func (c *Cluster) Holders() []sys.Addr {
 	var out []sys.Addr
 	for _, id := range c.Clients { // sorted list, not a map: order must be stable
 		// a crashed client's driver is kept until restart, but nobody is
-		// inside the critical section on a dead node
-		if c.Sim.Status(id) == sim.Crashed {
+		// inside the critical section on a dead node, or one not booted yet
+		if c.Sim.Program(id) == nil {
 			continue
 		}
 		d := c.clients[id]
@@ -257,14 +257,20 @@ func (c *Cluster) ServerOwner() int {
 	return int(int64(binary.LittleEndian.Uint64(v)))
 }
 
+// Images the cluster's Loader knows. A client's args are its id.
+const (
+	ImageServer = "lock-server"
+	ImageClient = "lock-client"
+)
+
 // Build makes a cluster: machine n0 is the server, n1 and up are clients.
+// Nothing is submitted yet: Setup is the world, for a hunt.Plan, and Start
+// submits it as it is. cfg.Loader is replaced.
 func Build(cfg sim.Config, clientCount int, retryMs, holdMs int64) *Cluster {
 	const serverID = 0
 
-	ids := []sys.Addr{Addr(serverID)}
 	var clientIDs []sys.Addr
 	for i := 1; i <= clientCount; i++ {
-		ids = append(ids, Addr(i))
 		clientIDs = append(clientIDs, Addr(i))
 	}
 
@@ -276,38 +282,58 @@ func Build(cfg sim.Config, clientCount int, retryMs, holdMs int64) *Cluster {
 		leaseMs: holdMs,
 	}
 
-	serverFactory := func(id sys.Addr) sys.Program {
+	serverFactory := func([]byte) sys.Program {
 		turn := &sys.Turn{}
 		d := &ServerDriver{
-			node: lockserver.NewServer(ID(id), &transport{turn}, &storage{turn}, &injector{turn}),
+			node: lockserver.NewServer(serverID, &transport{turn}, &storage{turn}, &injector{turn}),
 			turn: turn,
 		}
 		c.server = d
 		return d
 	}
 
-	clientFactory := func(id sys.Addr) sys.Program {
+	clientFactory := func(args []byte) sys.Program {
+		id, err := strconv.Atoi(string(args))
+		if err != nil {
+			panic(fmt.Sprintf("lockserver: client args %q are no id", args))
+		}
 		turn := &sys.Turn{}
 		d := &ClientDriver{
-			node: lockserver.NewClient(ID(id), serverID, retryMs, holdMs,
+			node: lockserver.NewClient(id, serverID, retryMs, holdMs,
 				&transport{turn}, &timers{turn, c.Sim.Workload()}, &storage{turn}, &injector{turn}),
 			turn:    turn,
 			history: c.history,
 			sim:     c.Sim,
 		}
-		c.clients[id] = d
+		c.clients[Addr(id)] = d
 		return d
 	}
 
 	// the history watches for crashes, which end a client's open operations
 	cfg.Observers = append(slices.Clone(cfg.Observers), c.history)
 
-	opts := []sim.Option{sim.WithFactory(Addr(serverID), serverFactory)}
-	c.Sim = sim.New(cfg, ids, clientFactory, opts...)
+	cfg.Loader = sim.Programs{ImageServer: serverFactory, ImageClient: clientFactory}
+	c.Sim = sim.New(cfg)
 
 	c.Sim.AddInvariant(c.checkMutualExclusion)
 
 	return c
+}
+
+// Setup boots the server and clientCount clients, at time 0.
+func Setup(clientCount int) []sim.Input {
+	out := []sim.Input{sim.Boot{Name: Addr(0), Image: ImageServer}}
+	for i := 1; i <= clientCount; i++ {
+		out = append(out, sim.Boot{Name: Addr(i), Image: ImageClient, Args: []byte(strconv.Itoa(i))})
+	}
+	return out
+}
+
+// Start submits Setup with no faults, for a test. The links are the default.
+func (c *Cluster) Start() {
+	for _, in := range Setup(len(c.Clients)) {
+		c.Sim.Submit(0, in)
+	}
 }
 
 // History is what the clients saw.
@@ -356,7 +382,7 @@ func (c *Cluster) CheckHistory() error {
 func (c *Cluster) CheckLiveness(budget sim.Duration) error {
 	before := c.Sim.Now()
 
-	if err := c.Sim.RunHealed(budget); err != nil {
+	if err := hunt.RunHealed(c.Sim, budget); err != nil {
 		return err
 	}
 

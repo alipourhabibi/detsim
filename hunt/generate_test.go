@@ -143,17 +143,17 @@ func TestGeneratePlanRespectsMaxDown(t *testing.T) {
 		p := plan(cfg, testNodes, seed)
 
 		downUntil := map[sys.Addr]sim.Time{}
-		for _, f := range p.Faults {
+		for _, f := range p.Inputs {
 			for id, until := range downUntil {
 				if until <= f.At {
 					delete(downUntil, id)
 				}
 			}
-			c, ok := f.Fault.(sim.CrashFault)
+			c, ok := f.In.(sim.Crash)
 			if !ok {
 				continue
 			}
-			downUntil[c.Node] = f.At.Add(c.Downtime)
+			downUntil[c.Machine] = f.At.Add(c.Downtime)
 			if len(downUntil) > maxDown {
 				t.Fatalf("seed %d: %d nodes down at t=%d, MaxDown is %d\n%s",
 					seed, len(downUntil), f.At, maxDown, p)
@@ -170,8 +170,8 @@ func TestZeroWeightKindNeverGenerated(t *testing.T) {
 
 	for seed := uint64(1); seed <= 50; seed++ {
 		p := plan(cfg, testNodes, seed)
-		for _, f := range p.Faults {
-			if _, isCrash := f.Fault.(sim.CrashFault); isCrash {
+		for _, f := range p.Inputs {
+			if _, isCrash := f.In.(sim.Crash); isCrash {
 				t.Fatalf("seed %d generated a crash with Crash weight 0", seed)
 			}
 		}
@@ -192,9 +192,9 @@ func TestAllZeroWeightsPanics(t *testing.T) {
 func TestGeneratePlanIsSortedByTime(t *testing.T) {
 	p := plan(testPlanConfig(), testNodes, 5)
 	for i := 1; i < p.Len(); i++ {
-		if p.Faults[i].At < p.Faults[i-1].At {
+		if p.Inputs[i].At < p.Inputs[i-1].At {
 			t.Fatalf("fault %d at t=%d follows one at t=%d",
-				i, p.Faults[i].At, p.Faults[i-1].At)
+				i, p.Inputs[i].At, p.Inputs[i-1].At)
 		}
 	}
 }
@@ -202,7 +202,7 @@ func TestGeneratePlanIsSortedByTime(t *testing.T) {
 func TestGeneratePlanStaysWithinUntil(t *testing.T) {
 	cfg := testPlanConfig()
 	p := plan(cfg, testNodes, 5)
-	for _, f := range p.Faults {
+	for _, f := range p.Inputs {
 		if f.At >= cfg.Until {
 			t.Fatalf("fault at t=%d, Until is %d", f.At, cfg.Until)
 		}
@@ -308,12 +308,11 @@ func TestPlanReplayIsStable(t *testing.T) {
 	p := plan(testPlanConfig(), testNodes, 31)
 
 	run := func() uint64 {
-		s := sim.New(testConfig(31), testNodes,
+		s := newSim(testConfig(31), testNodes,
 			func(id sys.Addr) sys.Program {
 				return &pingOnTimer{peer: next(id)}
 			})
 		p.Apply(s)
-		s.Start()
 		if err := s.RunUntil(10_000); err != nil {
 			t.Fatal(err)
 		}

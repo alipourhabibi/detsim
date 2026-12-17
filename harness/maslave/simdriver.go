@@ -96,29 +96,31 @@ func Node(s *sim.Sim, id int) *maslave.Node {
 	return s.Program(Addr(id)).(*Driver).node
 }
 
-// NewMasterSlavePinger builds the sim but does not start it, so the caller
-// can add invariants or use StartWith first.
-func NewMasterSlavePinger(config sim.Config, masterNode int, slaveNodes []int) *sim.Sim {
-	newNode := func(peers []int, role maslave.Role) sim.NodeFactory {
-		return func(a sys.Addr) sys.Program {
-			tn := &sys.Turn{}
-			return &Driver{
-				turn: tn,
-				node: maslave.New(id(a), peers, role, tickPeriod, transport{tn}, clock{tn}),
-			}
+// NewMasterSlavePinger builds a sim with one master pinging the slaves over
+// links with config net, and submits the setup.
+func NewMasterSlavePinger(config sim.Config, net sim.LinkConfig, masterNode int, slaveNodes []int) *sim.Sim {
+	build := func(self int, peers []int, role maslave.Role) sys.Program {
+		tn := &sys.Turn{}
+		return &Driver{
+			turn: tn,
+			node: maslave.New(self, peers, role, tickPeriod, transport{tn}, clock{tn}),
 		}
 	}
-
-	machines := []sys.Addr{Addr(masterNode)}
-	for _, s := range slaveNodes {
-		machines = append(machines, Addr(s))
+	config.Loader = sim.Programs{
+		"master": func(args []byte) sys.Program { return build(masterNode, slaveNodes, maslave.Master) },
+		"slave": func(args []byte) sys.Program {
+			self, err := strconv.Atoi(string(args))
+			if err != nil {
+				panic("maslave: bad slave args " + string(args))
+			}
+			return build(self, nil, maslave.Slave)
+		},
 	}
-	return sim.New(
-		config,
-		machines,
-		newNode(nil, maslave.Slave),
-		sim.WithFactory(
-			Addr(masterNode), newNode(slaveNodes, maslave.Master),
-		),
-	)
+	s := sim.New(config)
+	s.Submit(0, sim.Link{From: "*", To: "*", Config: net})
+	s.Submit(0, sim.Boot{Name: Addr(masterNode), Image: "master"})
+	for _, id := range slaveNodes {
+		s.Submit(0, sim.Boot{Name: Addr(id), Image: "slave", Args: []byte(strconv.Itoa(id))})
+	}
+	return s
 }

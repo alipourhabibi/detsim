@@ -11,9 +11,9 @@ import (
 func failsIfContains(nodes ...sys.Addr) func(*Plan) bool {
 	return func(p *Plan) bool {
 		seen := map[sys.Addr]bool{}
-		for _, f := range p.Faults {
-			if c, ok := f.Fault.(sim.CrashFault); ok {
-				seen[c.Node] = true
+		for _, f := range p.Inputs {
+			if c, ok := f.In.(sim.Crash); ok {
+				seen[c.Machine] = true
 			}
 		}
 		for _, n := range nodes {
@@ -32,11 +32,11 @@ func padded(crashNodes ...sys.Addr) *Plan {
 	at := sim.Time(0)
 	for i := range 20 {
 		at += 100
-		p.Faults = append(p.Faults, Scheduled{at, sim.NewPauseFault(n(i%5), 10)})
+		p.Inputs = append(p.Inputs, Scheduled{at, sim.Pause{Machine: n(i % 5), Duration: 10}})
 	}
 	for _, n := range crashNodes {
 		at += 100
-		p.Faults = append(p.Faults, Scheduled{at, sim.NewCrashFault(n, false, 50)})
+		p.Inputs = append(p.Inputs, Scheduled{at, sim.Crash{Machine: n, Downtime: 50}})
 	}
 	return p
 }
@@ -80,10 +80,10 @@ func TestShrinkDoesNotMutateInput(t *testing.T) {
 
 func TestShrinkOnMinimalPlanChangesNothing(t *testing.T) {
 	fails := failsIfContains(n(1), n(2), n(3))
-	p := &Plan{Faults: []Scheduled{
-		{100, sim.NewCrashFault(n(1), false, 1)},
-		{200, sim.NewCrashFault(n(2), false, 1)},
-		{300, sim.NewCrashFault(n(3), false, 1)},
+	p := &Plan{Inputs: []Scheduled{
+		{100, sim.Crash{Machine: n(1), Downtime: 1}},
+		{200, sim.Crash{Machine: n(2), Downtime: 1}},
+		{300, sim.Crash{Machine: n(3), Downtime: 1}},
 	}}
 	before := p.String()
 
@@ -127,11 +127,11 @@ func TestShrinkIsDeterministic(t *testing.T) {
 
 func TestShrinkHalvesValues(t *testing.T) {
 	fails := failsIfContains(n(2))
-	p := &Plan{Faults: []Scheduled{{100, sim.NewCrashFault(n(2), false, 487)}}}
+	p := &Plan{Inputs: []Scheduled{{100, sim.Crash{Machine: n(2), Downtime: 487}}}}
 
 	got := Shrink(p, fails)
 
-	if d := got.Faults[0].Fault.(sim.CrashFault).Downtime; d != 1 {
+	if d := got.Inputs[0].In.(sim.Crash).Downtime; d != 1 {
 		t.Fatalf("downtime shrunk to %d, want 1", d)
 	}
 }

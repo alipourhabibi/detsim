@@ -1,5 +1,10 @@
 package sim
 
+import (
+	"cmp"
+	"container/heap"
+)
+
 // Implements container/heap. Ordered by (At, Requeued, Seq).
 type eventQueue []Event
 
@@ -9,13 +14,26 @@ func (q eventQueue) Len() int {
 
 // At first, then Requeued, then Seq. Never anything else.
 func (q eventQueue) Less(i, j int) bool {
-	if q[i].At != q[j].At {
-		return q[i].At < q[j].At
+	return q[i].compare(q[j]) < 0
+}
+
+// compare orders events as the queue pops them.
+func (e Event) compare(o Event) int {
+	switch {
+	case e.At != o.At:
+		return cmp.Compare(e.At, o.At)
+	case e.Requeued != o.Requeued:
+		if e.Requeued {
+			return -1
+		}
+		return 1
 	}
-	if q[i].Requeued != q[j].Requeued {
-		return q[i].Requeued
-	}
-	return q[i].Seq < q[j].Seq
+	return cmp.Compare(e.Seq, o.Seq)
+}
+
+// fix restores the heap after events were removed in place.
+func (q *eventQueue) fix() {
+	heap.Init(q)
 }
 
 func (q eventQueue) Swap(i, j int) {
@@ -30,7 +48,7 @@ func (q *eventQueue) Pop() any {
 	old := *q
 	n := len(old)
 	e := old[n-1]
-	old[n-1] = Event{} // release the Data and Fault references
+	old[n-1] = Event{} // release the Data and In references
 	*q = old[:n-1]
 	return e
 }

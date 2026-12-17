@@ -2,6 +2,7 @@ package pingpong
 
 import (
 	"encoding/binary"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -88,21 +89,24 @@ func Node(s *sim.Sim, id int) *pingpong.PingPong {
 	return s.Program(Addr(id)).(*driver).node
 }
 
-// NewPingPong builds the sim but does not start it, so the caller can add
-// invariants or use StartWith first.
-func NewPingPong(config sim.Config, a, b int, rounds uint64) *sim.Sim {
-	newNode := func(peer int, rounds uint64, starter bool) sim.NodeFactory {
-		return func(a sys.Addr) sys.Program {
-			tn := &sys.Turn{}
-			return &driver{
-				node: pingpong.New(id(a), peer, rounds, 2*rounds, &transport{tn}, starter, Interval),
-				turn: tn,
-			}
+// NewPingPong builds a sim with machines a and b playing ping-pong over
+// links with config net, and submits the setup. a serves.
+func NewPingPong(config sim.Config, net sim.LinkConfig, a, b int, rounds uint64) *sim.Sim {
+	config.Loader = sim.Programs{"pingpong": func(args []byte) sys.Program {
+		var self, peer int
+		var serves bool
+		if _, err := fmt.Sscanf(string(args), "%d %d %t", &self, &peer, &serves); err != nil {
+			panic(fmt.Sprintf("pingpong: bad args %q: %v", args, err))
 		}
-	}
-
-	return sim.New(config, []sys.Addr{Addr(a), Addr(b)}, nil,
-		sim.WithFactory(Addr(a), newNode(b, rounds, true)),
-		sim.WithFactory(Addr(b), newNode(a, rounds, false)),
-	)
+		tn := &sys.Turn{}
+		return &driver{
+			node: pingpong.New(self, peer, rounds, 2*rounds, &transport{tn}, serves, Interval),
+			turn: tn,
+		}
+	}}
+	s := sim.New(config)
+	s.Submit(0, sim.Link{From: "*", To: "*", Config: net})
+	s.Submit(0, sim.Boot{Name: Addr(a), Image: "pingpong", Args: fmt.Appendf(nil, "%d %d true", a, b)})
+	s.Submit(0, sim.Boot{Name: Addr(b), Image: "pingpong", Args: fmt.Appendf(nil, "%d %d false", b, a)})
+	return s
 }

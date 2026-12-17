@@ -24,11 +24,11 @@ func (n *timerCount) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 
 func TestSetTimerResetsRatherThanStacks(t *testing.T) {
 	made := map[sys.Addr]*timerCount{}
-	s := New(testConfig(1), ids(0),
+	s := newSim(testConfig(1), ids(0),
 		stable(made, func(sys.Addr) *timerCount {
 			return &timerCount{}
 		}))
-	s.Start()
+	start(s)
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
 	}
@@ -62,9 +62,9 @@ func (n *cancelProbe) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 // CancelTimer bumps the token so a pending fire goes stale.
 func TestCancelTimerPreventsFire(t *testing.T) {
 	made := map[sys.Addr]*cancelProbe{}
-	s := New(testConfig(1), ids(0),
+	s := newSim(testConfig(1), ids(0),
 		stable(made, func(sys.Addr) *cancelProbe { return &cancelProbe{} }))
-	s.Start()
+	start(s)
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
 	}
@@ -96,13 +96,13 @@ func (n *armOnceThenCount) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 // // Timers set before a crash do not fire after the restart.
 func TestTimersDoNotSurviveCrash(t *testing.T) {
 	made := map[sys.Addr]*armOnceThenCount{}
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		stable(made, func(sys.Addr) *armOnceThenCount {
 			return &armOnceThenCount{}
 		}))
-	s.Start()
+	start(s)
 
-	s.ScheduleFault(50, NewCrashFault(n(0), false, 10)) // back up at t=60
+	s.Submit(50, Crash{Machine: n(0), Downtime: 10}) // back up at t=60
 	if err := s.RunUntil(300); err != nil {
 		t.Fatal(err)
 	}
@@ -116,11 +116,11 @@ func TestTimersDoNotSurviveCrash(t *testing.T) {
 // // A superseded timer is traced, not silently dropped.
 func TestSupersededTimerIsTraced(t *testing.T) {
 	made := map[sys.Addr]*timerCount{}
-	s := New(testConfig(1), ids(0),
+	s := newSim(testConfig(1), ids(0),
 		stable(made, func(sys.Addr) *timerCount {
 			return &timerCount{}
 		}))
-	s.Start()
+	start(s)
 	if err := s.RunUntil(100); err != nil {
 		t.Fatal(err)
 	}
@@ -153,11 +153,11 @@ func (n *ctxSaver) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 // counter catches it.
 // The panic comes back as a run error, like any handler panic.
 func TestSavedCtxPanics(t *testing.T) {
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		func(sys.Addr) sys.Program { return &ctxSaver{} })
-	s.Start()
-	if err := s.RunUntil(100); !errors.Is(err, ErrHandlerPanic) {
-		t.Fatalf("using a Ctx outside its callback gave %v, want ErrHandlerPanic", err)
+	start(s)
+	if err := s.RunUntil(100); !errors.Is(err, ErrProgramFault) {
+		t.Fatalf("using a Ctx outside its callback gave %v, want ErrProgramFault", err)
 	}
 }
 
@@ -182,9 +182,9 @@ func (n *ctxKeeper) OnMessage(sys.Ctx, sys.Addr, []byte) {}
 // a saved Ctx must panic after its callback, even if no other event ran
 func TestCtxPanicsAfterCallbackReturns(t *testing.T) {
 	made := map[sys.Addr]*ctxKeeper{}
-	s := New(testConfig(1), ids(0),
+	s := newSim(testConfig(1), ids(0),
 		stable(made, func(sys.Addr) *ctxKeeper { return &ctxKeeper{} }))
-	s.Start()
+	start(s)
 	if err := s.RunUntil(10); err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestCtxPanicsAfterCallbackReturns(t *testing.T) {
 // node 1 using node 0's Ctx must still panic.
 func TestCtxFromOtherNodeStartPanics(t *testing.T) {
 	made := map[sys.Addr]*ctxKeeper{}
-	s := New(testConfig(1), ids(0, 1),
+	s := newSim(testConfig(1), ids(0, 1),
 		stable(made, func(id sys.Addr) *ctxKeeper {
 			k := &ctxKeeper{}
 			if id == n(1) {
@@ -206,9 +206,9 @@ func TestCtxFromOtherNodeStartPanics(t *testing.T) {
 			return k
 		}))
 
-	s.Start()
-	if err := s.RunUntil(1); !errors.Is(err, ErrHandlerPanic) {
-		t.Fatalf("got %v, want ErrHandlerPanic", err)
+	start(s)
+	if err := s.RunUntil(1); !errors.Is(err, ErrProgramFault) {
+		t.Fatalf("got %v, want ErrProgramFault", err)
 	}
 	if _, ok := s.Get(n(1), "stolen"); ok {
 		t.Fatal("n0 Ctx wrote to n1 disk")
@@ -243,13 +243,13 @@ func (n *counter) OnMessage(sys.Ctx, sys.Addr, []byte) { n.got++ }
 func TestCrashInsideCallback(t *testing.T) {
 	c := &crasher{}
 	peer := &counter{}
-	s := New(delayedConfig(1, 5), ids(0, 1), func(id sys.Addr) sys.Program {
+	s := newSim(delayedConfig(1, 5), ids(0, 1), func(id sys.Addr) sys.Program {
 		if id == n(0) {
 			return c
 		}
 		return peer
 	})
-	s.Start()
+	start(s)
 	s.send(n(1), n(0), msg(1))
 	if err := s.RunUntil(20); err != nil {
 		t.Fatal(err)

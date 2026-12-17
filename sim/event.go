@@ -23,8 +23,10 @@ type EventKind uint8
 const (
 	EvDeliver EventKind = iota // a message arrives
 	EvTimer                    // a timer fires
-	EvRestart                  // a crashed node comes back up
-	EvFault                    // the harness changes the simulator
+	EvRestart                  // a crashed machine comes back up, after its downtime
+	EvInput                    // an input changes the world
+	EvStart                    // a process gets OnStart
+	EvResume                   // a paused machine resumes, after its pause
 )
 
 type Event struct {
@@ -47,8 +49,8 @@ type Event struct {
 	// lands exactly at resume time can't pass older ones on the same link.
 	Requeued bool
 
-	Data  []byte // EvDeliver only: the message body, a copy made at send
-	Fault Fault  // EvFault only
+	Data []byte // EvDeliver only: the message body, a copy made at send
+	In   Input  // EvInput only
 }
 
 // name is the event kind as records show it.
@@ -60,8 +62,12 @@ func (k EventKind) name() string {
 		return "timer"
 	case EvRestart:
 		return "restart"
-	case EvFault:
+	case EvInput:
 		return "input"
+	case EvStart:
+		return "start"
+	case EvResume:
+		return "resume"
 	}
 	return k.String()
 }
@@ -74,8 +80,12 @@ func (k EventKind) String() string {
 		return "EventTimer"
 	case EvRestart:
 		return "EventRestart"
-	case EvFault:
-		return "EventFault"
+	case EvInput:
+		return "EventInput"
+	case EvStart:
+		return "EventStart"
+	case EvResume:
+		return "EventResume"
 	}
 	return fmt.Sprintf("EvUnknown(%d)", uint8(k))
 }
@@ -89,8 +99,8 @@ func (e Event) Describe() string {
 		return fmt.Sprintf("timer %q tok=%d", e.Name, e.Token)
 	case EvRestart:
 		return fmt.Sprintf("restart ep=%d", e.Epoch)
-	case EvFault:
-		return fmt.Sprintf("fault %v", e.Fault)
+	case EvInput:
+		return fmt.Sprintf("input %v", e.In)
 	default:
 		return e.Kind.String()
 	}

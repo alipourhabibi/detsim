@@ -2,6 +2,7 @@ package hunt
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -106,17 +107,17 @@ func TestBuggifyDoesNotMoveFaultDraws(t *testing.T) {
 	a := plan(few, testNodes, seed)
 	b := plan(testBuggifyConfig(25), testNodes, seed)
 
-	if len(a.Faults) != len(b.Faults) {
+	if len(a.Inputs) != len(b.Inputs) {
 		t.Fatalf("more buggify points changed the fault count: %d then %d",
-			len(a.Faults), len(b.Faults))
+			len(a.Inputs), len(b.Inputs))
 	}
-	for i := range a.Faults {
-		if a.Faults[i].At != b.Faults[i].At {
+	for i := range a.Inputs {
+		if a.Inputs[i].At != b.Inputs[i].At {
 			t.Fatalf("fault %d moved from t=%d to t=%d",
-				i, a.Faults[i].At, b.Faults[i].At)
+				i, a.Inputs[i].At, b.Inputs[i].At)
 		}
-		if !a.Faults[i].Fault.Equal(b.Faults[i].Fault) {
-			t.Fatalf("fault %d changed:\n%v\n%v", i, a.Faults[i], b.Faults[i])
+		if !reflect.DeepEqual(a.Inputs[i].In, b.Inputs[i].In) {
+			t.Fatalf("fault %d changed:\n%v\n%v", i, a.Inputs[i], b.Inputs[i])
 		}
 	}
 }
@@ -152,7 +153,7 @@ func TestShrinkRemovesBuggifyPoints(t *testing.T) {
 	}
 
 	p := &Plan{
-		Faults:  []Scheduled{{100, sim.NewPauseFault(n(0), 10)}},
+		Inputs:  []Scheduled{{100, sim.Pause{Machine: n(0), Duration: 10}}},
 		Buggify: []string{"a/one", "a/two", "b/three", "b/four"},
 	}
 
@@ -161,8 +162,8 @@ func TestShrinkRemovesBuggifyPoints(t *testing.T) {
 	if len(got.Buggify) != 1 || got.Buggify[0] != "a/one" {
 		t.Fatalf("shrink left %v, want only a/one", got.Buggify)
 	}
-	if len(got.Faults) != 0 {
-		t.Fatalf("shrink kept %d faults that did not matter", len(got.Faults))
+	if len(got.Inputs) != 0 {
+		t.Fatalf("shrink kept %d faults that did not matter", len(got.Inputs))
 	}
 }
 

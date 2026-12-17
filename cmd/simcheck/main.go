@@ -19,13 +19,12 @@ func main() {
 	// HashState folds program state into the hash too. The jitter makes the
 	// seed matter, or every seed is the same run.
 	config := sim.Config{
-		Seed:          *seed,
-		MaxEvents:     1_000_000,
-		HashState:     true,
-		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
+		Seed:      *seed,
+		MaxEvents: 1_000_000,
+		HashState: true,
 	}
-	s := pingpong.NewPingPong(config, 0, 1, *rounds)
-	s.Start()
+	net := sim.LinkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}}
+	s := pingpong.NewPingPong(config, net, 0, 1, *rounds)
 
 	if err := s.RunUntilQuiescent(); err != nil {
 		fmt.Fprintf(os.Stderr, "run failed: %v\n", err)
