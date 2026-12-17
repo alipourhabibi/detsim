@@ -400,26 +400,32 @@ func TestIsolation(t *testing.T) {
 		}
 		return out
 	}
-	cfg := func() tcfg {
-		c := testConfig(9)
-		c.net = &LinkConfig{Delay: DelaySpec{Kind: DelayUniform, Base: 1, Spread: 9}}
-		return c
-	}
-	alone := treeSim(cfg(), progs, "a", "b")
-	run(t, alone, 500)
-	crowded := treeSim(cfg(), progs, "a", "b", "c")
-	run(t, crowded, 500)
-
-	x, y := about(alone), about(crowded)
-	if len(x) == 0 {
-		t.Fatal("no records about a and b")
-	}
-	if !slices.Equal(x, y) {
-		for i := range min(len(x), len(y)) {
-			if x[i] != y[i] {
-				t.Fatalf("record %d about a or b differs:\n%s\n%s", i, x[i], y[i])
-			}
+	// step 6: it holds with loss and duplication on too
+	for _, net := range []LinkConfig{
+		{Delay: DelaySpec{Kind: DelayUniform, Base: 1, Spread: 9}},
+		{Delay: DelaySpec{Kind: DelayUniform, Base: 1, Spread: 9}, LossPPM: 200_000, DupPPM: 200_000},
+	} {
+		cfg := func() tcfg {
+			c := testConfig(9)
+			c.net = &net
+			return c
 		}
-		t.Fatalf("%d records about a and b alone, %d with c", len(x), len(y))
+		alone := treeSim(cfg(), progs, "a", "b")
+		run(t, alone, 500)
+		crowded := treeSim(cfg(), progs, "a", "b", "c")
+		run(t, crowded, 500)
+
+		x, y := about(alone), about(crowded)
+		if len(x) == 0 {
+			t.Fatal("no records about a and b")
+		}
+		if !slices.Equal(x, y) {
+			for i := range min(len(x), len(y)) {
+				if x[i] != y[i] {
+					t.Fatalf("%+v: record %d about a or b differs:\n%s\n%s", net, i, x[i], y[i])
+				}
+			}
+			t.Fatalf("%+v: %d records about a and b alone, %d with c", net, len(x), len(y))
+		}
 	}
 }

@@ -36,6 +36,7 @@ type proc struct {
 	rand     Rand
 	timers   map[string]uint64 // name to current token.
 	spawns   map[string]int    // spawn count per name.
+	flows    map[uint64]*flow  // flows to other processes by pid; 0 is the outside
 	dead     bool
 }
 
@@ -74,6 +75,7 @@ func (s *Sim) newProc(m *machine, parent *proc, addr sys.Addr, ident, image stri
 		rand:   s.streams.proc(ident), // one stream per pid
 		timers: map[string]uint64{},
 		spawns: map[string]int{},
+		flows:  map[uint64]*flow{},
 	}
 	if parent != nil {
 		parent.children = append(parent.children, p)

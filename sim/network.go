@@ -127,9 +127,7 @@ func (o overlay) on(c LinkConfig) LinkConfig {
 
 type link struct {
 	overlay overlay
-
-	lastArrival Time   // FIFO cursor
-	epoch       uint64 // bumped on connection reset
+	epoch   uint64 // the connection: bumped on a reset
 }
 
 type RuleID uint64
@@ -311,11 +309,10 @@ func (n *Network) degrade(d Degrade, machines []sys.Addr) {
 	}
 }
 
-// reset models a TCP reset. A connection carries both directions, so both
-// links lose everything in flight and restart FIFO ordering from here.
+// reset models a TCP reset. A connection carries both directions, so every
+// flow between the two machines loses what is in flight, and starts FIFO
+// ordering again from here.
 func (n *Network) reset(a, b sys.Addr) {
-	for _, l := range []*link{n.link(a, b), n.link(b, a)} {
-		l.epoch++
-		l.lastArrival = 0
-	}
+	n.link(a, b).epoch++
+	n.link(b, a).epoch++
 }

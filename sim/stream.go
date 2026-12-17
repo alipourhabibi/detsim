@@ -16,9 +16,9 @@ var _ Rand = (*rand.Rand)(nil)
 // separate PCG sequence, so adding a stream leaves every existing seed
 // producing exactly the run it produced before.
 const (
-	StreamDelay uint64 = iota + 1
-	StreamLoss
-	StreamDup
+	StreamDelay uint64 = iota + 1 // reserved: messages have their own streams now.
+	StreamLoss                    // reserved
+	StreamDup                     // reserved
 	StreamFault
 	StreamWorkload
 	StreamClock
@@ -29,21 +29,23 @@ const (
 type streams struct {
 	seed uint64
 
-	delay    *rand.Rand
-	loss     *rand.Rand
-	dup      *rand.Rand
 	fault    *rand.Rand
 	workload *rand.Rand
+
+	// scratch is reseeded for every message, so a message's stream costs no
+	// allocation.
+	scratch    *rand.PCG
+	scratchRnd *rand.Rand
 }
 
 func newStreams(seed uint64) *streams {
+	pcg := rand.NewPCG(seed, 0)
 	return &streams{
-		seed:     seed,
-		delay:    NewStream(seed, StreamDelay),
-		loss:     NewStream(seed, StreamLoss),
-		dup:      NewStream(seed, StreamDup),
-		fault:    NewStream(seed, StreamFault),
-		workload: NewStream(seed, StreamWorkload),
+		seed:       seed,
+		fault:      NewStream(seed, StreamFault),
+		workload:   NewStream(seed, StreamWorkload),
+		scratch:    pcg,
+		scratchRnd: rand.New(pcg),
 	}
 }
 
@@ -63,6 +65,30 @@ func procStreamID(identity string) uint64 {
 	h.Write([]byte("proc\x00"))
 	h.Write([]byte(identity))
 	return h.Sum64()
+}
+
+// message gives the stream of message number n on the flow from src to dst,
+// by identity. It is valid until the next call.
+func (s *streams) message(src, dst string, n uint64) Rand {
+	s.scratch.Seed(s.seed, messageStreamID(src, dst, n))
+	return s.scratchRnd
+}
+
+// messageStreamID is fnv64a("flow" 0x00 src 0x00 dst 0x00 u64le(n)). Never
+// change it: every saved run depends on it.
+func messageStreamID(src, dst string, n uint64) uint64 {
+	h := fnvOffset
+	for _, part := range []string{"flow", src, dst} {
+		for i := range len(part) {
+			h = (h ^ uint64(part[i])) * fnvPrime
+		}
+		h = (h ^ 0) * fnvPrime
+	}
+	for range 8 {
+		h = (h ^ (n & 0xff)) * fnvPrime
+		n >>= 8
+	}
+	return h
 }
 
 func NewStream(seed, id uint64) *rand.Rand {

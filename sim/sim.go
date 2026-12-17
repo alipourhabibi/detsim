@@ -82,6 +82,7 @@ type Sim struct {
 	procs   map[uint64]*proc   // live processes by pid
 	byAddr  map[sys.Addr]*proc // live processes by address
 	plist   []*proc            // every process ever, in pid order; dead ones are skipped
+	outside map[uint64]*flow   // flows from the outside, by destination pid
 
 	invariants []Invariant
 
@@ -108,6 +109,7 @@ func New(cfg Config) *Sim {
 		volumes:  map[string]Store{},
 		procs:    map[uint64]*proc{},
 		byAddr:   map[sys.Addr]*proc{},
+		outside:  map[uint64]*flow{},
 
 		observers: slices.Clone(cfg.Observers),
 		hash:      newRunHash(),
@@ -516,9 +518,6 @@ func (s *Sim) apply(p *proc, ef *Effect) {
 	}
 }
 
-// send takes data that is already a copy (Ctx.Send or the Send input made it),
-// so it is shared by the deliveries and the records and nobody changes it.
-// from is the sender's address and src its identity, or the outside's.
 func (s *Sim) send(from sys.Addr, src string, to sys.Addr, data []byte) {
 	// Resolve the address now, to a live pid. A message to nobody is
 	// dropped, and the sender learns it only from a timeout.
@@ -537,8 +536,21 @@ func (s *Sim) send(from sys.Addr, src string, to sys.Addr, data []byte) {
 
 	fm, tm := machineOf(from), machineOf(to)
 	cfg := s.network.config(fm, tm)
-	loss := s.streams.loss.Int64N(1_000_000) < int64(cfg.LossPPM)
-	dup := s.streams.dup.Int64N(1_000_000) < int64(cfg.DupPPM)
+	l := s.network.link(fm, tm)
+
+	// Count the message on its flow, then take all its draws from its own
+	// stream, every time and in this order: loss, duplication, the delay of
+	// each copy. They are a pure function of the seed, the flow and the
+	// message's number, so nothing elsewhere in the run can shift them.
+	f := s.flow(s.byAddr[from], from, pid)
+	if f.epoch != l.epoch {
+		*f = flow{epoch: l.epoch} // a reset: the old cursor is for messages that are gone
+	}
+	f.count++
+	r := s.streams.message(src, dst, f.count)
+	loss := r.Int64N(1_000_000) < int64(cfg.LossPPM)
+	dup := r.Int64N(1_000_000) < int64(cfg.DupPPM)
+	first, second := cfg.Delay.Sample(r), cfg.Delay.Sample(r)
 
 	base := Event{At: s.now, Kind: EvDeliver, Source: from, Target: to, SrcID: src, DstID: dst}
 
@@ -550,27 +562,50 @@ func (s *Sim) send(from sys.Addr, src string, to sys.Addr, data []byte) {
 		s.dropped(base, "loss")
 		return
 	}
-	base.Data, base.Pid = data, pid
-	s.scheduleDeliver(base, cfg)
+	base.Data, base.Pid, base.Conn = data, pid, l.epoch
+	s.deliver(base, f, cfg, first)
 	if dup {
-		s.scheduleDeliver(base, cfg)
+		s.deliver(base, f, cfg, second)
 		s.emit(Record{Kind: RecDuplicated, Proc: src, Peer: dst})
 	}
 }
 
-func (s *Sim) scheduleDeliver(e Event, cfg LinkConfig) {
-	l := s.network.link(machineOf(e.Source), machineOf(e.Target))
-	at := s.now.Add(cfg.Delay.Sample(s.streams.delay))
+// flow is the traffic from one process to another: its message count and its
+// FIFO cursor. Two flows on one link don't order each other.
+type flow struct {
+	count       uint64
+	lastArrival Time   // FIFO cursor
+	epoch       uint64 // the link's connection epoch it was last used in
+}
+
+// flow gives the flow from sender p (nil for the outside) to pid. A flow dies
+// with either pid: a new pid is a new key, so it starts a new flow.
+func (s *Sim) flow(p *proc, from sys.Addr, pid uint64) *flow {
+	flows := s.outside
+	if from != sys.Outside {
+		flows = p.flows
+	}
+	f, ok := flows[pid]
+	if !ok {
+		f = &flow{}
+		flows[pid] = f
+	}
+	return f
+}
+
+// deliver pushes one copy of a message, delay after now.
+func (s *Sim) deliver(e Event, f *flow, cfg LinkConfig, delay Duration) {
+	at := s.now.Add(delay)
 
 	// In FIFO the ordering is preserved. The cursor is kept up to date while
 	// reordering too, so when FIFO comes back on, new messages still go after
 	// the ones in flight.
 	if !cfg.Reorder {
-		at = max(at, l.lastArrival+1)
+		at = max(at, f.lastArrival+1)
 	}
-	l.lastArrival = max(l.lastArrival, at)
+	f.lastArrival = max(f.lastArrival, at)
 
-	e.At, e.Conn = at, l.epoch
+	e.At = at
 	s.push(e)
 }
 

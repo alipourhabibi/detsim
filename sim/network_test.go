@@ -475,19 +475,21 @@ func TestIsolateBlocksBothDirections(t *testing.T) {
 	}
 }
 
-// resetConnection models a TCP reset: ordering guarantees restart from scratch,
-// so the FIFO cursor must go back to zero.
+// A reset is a new connection, so FIFO starts again: a message sent after it
+// doesn't wait behind one the reset dropped.
 func TestResetConnectionClearsFIFOCursor(t *testing.T) {
-	s := newSim(testConfig(1), ids(0, 1), noop)
+	made := map[sys.Addr]*oneShot{}
+	s := newSim(delayedConfig(1, 100), ids(0, 1), stable(made, func(sys.Addr) *oneShot { return &oneShot{} }))
 	start(s)
-
-	l := s.network.link(n(0), n(1))
-	l.lastArrival = 5000
-
+	s.send(n(1), "n1@1", n(0), msg(1)) // would land at 100
 	s.network.reset(n(0), n(1))
-
-	if l.lastArrival != 0 {
-		t.Fatalf("lastArrival = %d after reset, want 0", l.lastArrival)
+	s.network.bases = append(s.network.bases, Link{From: "*", To: "*", Config: LinkConfig{Delay: DelaySpec{Base: 5}}})
+	s.send(n(1), "n1@1", n(0), msg(2)) // lands at 5, not after 100
+	if err := s.RunUntil(50); err != nil {
+		t.Fatal(err)
+	}
+	if got := made[n(0)].got; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("got %v by t=50, want [2]", got)
 	}
 }
 

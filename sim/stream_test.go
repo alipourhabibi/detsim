@@ -51,30 +51,22 @@ func TestStreamsAreIndependent(t *testing.T) {
 	}
 }
 
-func TestPartitionDoesNotShiftLossStream(t *testing.T) {
-	drawsAfter := func(partition bool) int64 {
-		cfg := testConfig(11)
-		cfg.net = &LinkConfig{LossPPM: 300_000}
-		s := newSim(cfg, ids(0, 1),
-			func(id sys.Addr) sys.Program {
-				if id == n(0) {
-					return &pingOnTimer{peer: n(1)}
-				}
-				return noopProgram{}
-			})
-		start(s)
-		if partition {
-			s.network.partition(ids(0), ids(1))
-		}
-		if err := s.RunUntil(200); err != nil {
-			t.Fatal(err)
-		}
-		return s.streams.loss.Int64N(1 << 40) // stream position after the run
+// A message's stream is a function of the seed, the flow and its number
+// only. Changing any of them changes it.
+func TestMessageStreamID(t *testing.T) {
+	a := messageStreamID("n0@1", "n1@1", 1)
+	if a != messageStreamID("n0@1", "n1@1", 1) {
+		t.Fatal("the same message got two ids")
 	}
-
-	if drawsAfter(false) != drawsAfter(true) {
-		t.Fatal("partitioning changed the loss stream position; loss is being " +
-			"sampled conditionally")
+	for _, b := range []uint64{
+		messageStreamID("n0@1", "n1@1", 2),
+		messageStreamID("n1@1", "n0@1", 1),
+		messageStreamID("n0@2", "n1@1", 1),
+		messageStreamID("n0@1n", "1@1", 1),
+	} {
+		if a == b {
+			t.Fatal("two messages share a stream id")
+		}
 	}
 }
 
