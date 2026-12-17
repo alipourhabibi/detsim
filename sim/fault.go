@@ -10,6 +10,12 @@ import (
 	"github.com/alipourhabibi/detsim/sys"
 )
 
+// Hashable is a fault that can be hashed into the trace.
+type Hashable interface {
+	HashInto(w io.Writer)
+	Equal(other any) bool
+}
+
 // Fault is a simulated event: such as a partition, a crash,
 // a dropped link. They are scheduled like other events, they carry a
 // timestamp, appear in the trace, and contribute to the run hash.
@@ -84,7 +90,7 @@ func ParseFault(s string) (Fault, error) {
 	case scan(s, "node %s restarted", &a):
 		f = NewRestartFault(a)
 	case scan(s, "node %s resumed with token %d", &a, &n):
-		f = resumeFault{Node: a, Token: uint64(n)}
+		f = ResumeFault{Node: a, Token: uint64(n)}
 	case strings.HasPrefix(s, "partition "):
 		f = parsePartition(strings.TrimPrefix(s, "partition "))
 	case scan(s, "isolate %s", &a):
@@ -100,9 +106,9 @@ func ParseFault(s string) (Fault, error) {
 	case scan(s, "reset connection %s -> %s", &a, &b):
 		f = NewResetConnectionFault(a, b)
 	case scan(s, "block %s -> %s", &a, &b):
-		f = blockLinkFault{From: a, To: b}
+		f = BlockLinkFault{From: a, To: b}
 	case s == "quiesce":
-		f = quiesceFault{}
+		f = QuiesceFault{}
 	}
 
 	// Write it back out. Anything that does not come back the same was not
@@ -149,4 +155,36 @@ func parseNodes(s string) ([]sys.Addr, bool) {
 		out = append(out, sys.Addr(field))
 	}
 	return out, true
+}
+
+// Halve cuts the number in a fault in half. false when it is already 1, or
+// the fault has no number.
+func Halve(f Fault) (Fault, bool) {
+	switch f := f.(type) {
+	case CrashFault:
+		if f.Downtime <= 1 { // 0 means stay down, that is not a smaller crash
+			return nil, false
+		}
+		f.Downtime /= 2
+		return f, true
+	case PauseFault:
+		if f.Duration <= 1 {
+			return nil, false
+		}
+		f.Duration /= 2
+		return f, true
+	case LossLinkFault:
+		if f.DropPPM <= 1 {
+			return nil, false
+		}
+		f.DropPPM /= 2
+		return f, true
+	case DuplicateLinkFault:
+		if f.DuplicatePPM <= 1 {
+			return nil, false
+		}
+		f.DuplicatePPM /= 2
+		return f, true
+	}
+	return nil, false
 }

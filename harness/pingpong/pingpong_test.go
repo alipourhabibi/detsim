@@ -18,7 +18,7 @@ func TestDeterministicSameProcess(t *testing.T) {
 		config := sim.Config{
 			Seed:          seed,
 			MaxEvents:     1_000_000,
-			TraceLevel:    sim.TraceHashEventsAndState,
+			HashState:     true,
 			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 		}
 		s := NewPingPong(config, 0, 1, 200)
@@ -26,7 +26,7 @@ func TestDeterministicSameProcess(t *testing.T) {
 		if err := s.RunUntilQuiescent(); err != nil {
 			t.Fatalf("run failed: %v", err)
 		}
-		return s.Trace().Sum(), Node(s, 0).Rounds, Node(s, 1).Rounds
+		return s.Hash(), Node(s, 0).Rounds, Node(s, 1).Rounds
 	}
 
 	for _, seed := range []uint64{1, 42, 999} {
@@ -88,7 +88,7 @@ func TestSeedsDiverge(t *testing.T) {
 		config := sim.Config{
 			Seed:          seed,
 			MaxEvents:     1_000_000,
-			TraceLevel:    sim.TraceHashEventsAndState,
+			HashState:     true,
 			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 		}
 		s := NewPingPong(config, 0, 1, 200)
@@ -96,7 +96,7 @@ func TestSeedsDiverge(t *testing.T) {
 		if err := s.RunUntilQuiescent(); err != nil {
 			t.Fatalf("run failed: %v", err)
 		}
-		return s.Trace().Sum(), s.EventCount()
+		return s.Hash(), s.EventCount()
 	}
 
 	hashes := map[uint64]struct{}{}
@@ -132,7 +132,7 @@ func TestVirtualTimeIsFree(t *testing.T) {
 	config := sim.Config{
 		Seed:          100,
 		MaxEvents:     10_000_000,
-		TraceLevel:    sim.TraceHashEventsAndState,
+		HashState:     true,
 		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 	}
 	s := NewPingPong(config, 0, 1, rounds)

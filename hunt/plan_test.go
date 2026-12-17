@@ -1,15 +1,18 @@
-package sim
+package hunt
 
 import (
-	"github.com/alipourhabibi/detsim/sys"
 	"strings"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
+	"github.com/alipourhabibi/detsim/trace"
 )
 
 func TestPlanCloneIsIndependent(t *testing.T) {
 	p := &Plan{Faults: []Scheduled{
-		{At: 10, Fault: NewCrashFault(n(0), false, 100)},
-		{At: 20, Fault: NewHealFault(0)},
+		{At: 10, Fault: sim.NewCrashFault(n(0), false, 100)},
+		{At: 20, Fault: sim.NewHealFault(0)},
 	}}
 
 	c := p.Clone()
@@ -28,9 +31,9 @@ func TestPlanCloneIsIndependent(t *testing.T) {
 // from the output alone.
 func TestPlanStringNamesEveryFault(t *testing.T) {
 	p := &Plan{Faults: []Scheduled{
-		{At: 10, Fault: NewCrashFault(n(3), true, 100)},
-		{At: 20, Fault: NewPartitionFault(ids(0, 1), ids(2, 3))},
-		{At: 30, Fault: NewHealFault(0)},
+		{At: 10, Fault: sim.NewCrashFault(n(3), true, 100)},
+		{At: 20, Fault: sim.NewPartitionFault(ids(0, 1), ids(2, 3))},
+		{At: 30, Fault: sim.NewHealFault(0)},
 	}}
 
 	out := p.String()
@@ -46,27 +49,31 @@ func TestPlanStringNamesEveryFault(t *testing.T) {
 
 func TestPlanApplySchedulesEverything(t *testing.T) {
 	p := &Plan{Faults: []Scheduled{
-		{At: 100, Fault: NewCrashFault(n(0), false, 50)},
-		{At: 300, Fault: NewPauseFault(n(1), 50)},
+		{At: 100, Fault: sim.NewCrashFault(n(0), false, 50)},
+		{At: 300, Fault: sim.NewPauseFault(n(1), 50)},
 	}}
 
-	s := New(testConfig(1), ids(0, 1), noop)
-	s.StartWith(p)
+	cfg := testConfig(1)
+	rec := trace.NewRecorder(trace.KeepAll)
+	cfg.Observers = []sim.Observer{rec}
+	s := sim.New(cfg, ids(0, 1), noop)
+	p.Apply(s)
+	s.Start()
 
 	if err := s.RunUntil(1000); err != nil {
 		t.Fatal(err)
 	}
 
 	// Each planned fault must appear at its planned instant. Counting all
-	// EvFault entries would be wrong: a pause schedules its own resume, and a
+	// input records would be wrong: a pause schedules its own resume, and a
 	// crash with downtime schedules its own restart.
 	for _, want := range p.Faults {
 		found := false
-		for _, e := range s.Trace().Entries() {
-			if e.Kind != EnEvent || e.Event.Kind != EvFault {
+		for _, r := range rec.Records() {
+			if r.Kind != sim.RecInput {
 				continue
 			}
-			if e.Event.At == want.At && want.Fault.Equal(e.Event.Fault) {
+			if r.At == want.At && r.Name == want.Fault.String() {
 				found = true
 				break
 			}
@@ -86,8 +93,8 @@ func TestGeneratePlanMaxDownCountsIsolate(t *testing.T) {
 	}
 	nodes := ids(0, 1, 2, 3, 4)
 	for seed := uint64(1); seed < 20; seed++ {
-		p := GeneratePlan(cfg, nodes, seed, NewStream(seed, StreamFault))
-		downUntil := map[sys.Addr]Time{}
+		p := GeneratePlan(cfg, nodes, seed, sim.NewStream(seed, sim.StreamFault))
+		downUntil := map[sys.Addr]sim.Time{}
 		isolated := map[sys.Addr]bool{}
 		for _, f := range p.Faults {
 			for id, until := range downUntil {
@@ -96,11 +103,11 @@ func TestGeneratePlanMaxDownCountsIsolate(t *testing.T) {
 				}
 			}
 			switch x := f.Fault.(type) {
-			case crashFault:
+			case sim.CrashFault:
 				downUntil[x.Node] = f.At.Add(x.Downtime)
-			case isolateFault:
+			case sim.IsolateFault:
 				isolated[x.Node] = true
-			case healFault:
+			case sim.HealFault:
 				clear(isolated)
 			}
 			out := map[sys.Addr]bool{}
@@ -121,9 +128,9 @@ func TestGeneratePlanMaxDownCountsIsolate(t *testing.T) {
 func TestGeneratePlanWipeChanceZeroNeverWipes(t *testing.T) {
 	cfg := PlanConfig{Until: 50_000, MeanGap: 20, MaxDown: 3, Weights: Weights{Crash: 1}}
 	for seed := uint64(1); seed < 10; seed++ {
-		p := GeneratePlan(cfg, ids(0, 1, 2, 3, 4), seed, NewStream(seed, StreamFault))
+		p := GeneratePlan(cfg, ids(0, 1, 2, 3, 4), seed, sim.NewStream(seed, sim.StreamFault))
 		for _, f := range p.Faults {
-			if c, ok := f.Fault.(crashFault); ok && c.WipeDisk {
+			if c, ok := f.Fault.(sim.CrashFault); ok && c.WipeDisk {
 				t.Fatalf("seed %d: wipe at t=%d with WipeChance 0", seed, f.At)
 			}
 		}
@@ -133,9 +140,9 @@ func TestGeneratePlanWipeChanceZeroNeverWipes(t *testing.T) {
 // WipeChance N is 1 in N, not 1 in N+1: with N=1 every crash wipes
 func TestGeneratePlanWipeChanceOneAlwaysWipes(t *testing.T) {
 	cfg := PlanConfig{Until: 5_000, MeanGap: 20, MaxDown: 3, WipeChance: 1, Weights: Weights{Crash: 1}}
-	p := GeneratePlan(cfg, ids(0, 1, 2, 3, 4), 1, NewStream(1, StreamFault))
+	p := GeneratePlan(cfg, ids(0, 1, 2, 3, 4), 1, sim.NewStream(1, sim.StreamFault))
 	for _, f := range p.Faults {
-		if c, ok := f.Fault.(crashFault); ok && !c.WipeDisk {
+		if c, ok := f.Fault.(sim.CrashFault); ok && !c.WipeDisk {
 			t.Fatalf("crash at t=%d did not wipe with WipeChance 1", f.At)
 		}
 	}

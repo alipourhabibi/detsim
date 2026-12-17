@@ -1,4 +1,4 @@
-package sim
+package hunt
 
 import (
 	"bufio"
@@ -8,12 +8,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/alipourhabibi/detsim/sim"
 )
 
 var ErrCorpusVersion = errors.New("sim: corpus version mismatch")
 
-// corpusVersion changes when a stored seed stops meaning what it meant.
-const corpusVersion = 2
+// corpusVersion changes when the file format changes. sim.Version, stored
+// next to it, changes when a stored seed stops meaning the same run.
+const corpusVersion = 3
 
 // SeedFailure is one seed that failed, and why.
 type SeedFailure struct {
@@ -49,7 +52,7 @@ func SaveCorpus(w io.Writer, header string, entries []SeedEntry) error {
 
 	bw := bufio.NewWriter(w)
 
-	fmt.Fprintf(bw, "version %d\n", corpusVersion)
+	fmt.Fprintf(bw, "version %d engine %d\n", corpusVersion, sim.Version)
 	for line := range strings.Lines(header) {
 		fmt.Fprintf(bw, "# %s", line)
 		if !strings.HasSuffix(line, "\n") {
@@ -96,13 +99,17 @@ func LoadCorpus(r io.Reader) ([]SeedEntry, error) {
 	if !sc.Scan() {
 		return nil, fmt.Errorf("sim: empty corpus")
 	}
-	var got int
-	if _, err := fmt.Sscanf(sc.Text(), "version %d", &got); err != nil {
+	var got, engine int
+	if _, err := fmt.Sscanf(sc.Text(), "version %d engine %d", &got, &engine); err != nil {
 		return nil, fmt.Errorf("sim: corpus has no version line")
 	}
 	if got != corpusVersion {
 		return nil, fmt.Errorf("%w: file is %d, this build reads %d",
 			ErrCorpusVersion, got, corpusVersion)
+	}
+	if engine != sim.Version {
+		return nil, fmt.Errorf("%w: seeds are for engine %d, this is engine %d",
+			ErrCorpusVersion, engine, sim.Version)
 	}
 
 	var entries []SeedEntry
@@ -192,10 +199,10 @@ func (p *Plan) addLine(text string) error {
 	if err != nil {
 		return fmt.Errorf("%q has a bad time", text)
 	}
-	f, err := ParseFault(rest)
+	f, err := sim.ParseFault(rest)
 	if err != nil {
 		return err
 	}
-	p.Faults = append(p.Faults, Scheduled{At: Time(t), Fault: f})
+	p.Faults = append(p.Faults, Scheduled{At: sim.Time(t), Fault: f})
 	return nil
 }

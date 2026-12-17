@@ -16,12 +16,12 @@ func main() {
 	rounds := flag.Uint64("rounds", 200, "ping-pong rounds")
 	flag.Parse()
 
-	// The hash needs a trace level, or it stays at the FNV start value. The
-	// jitter makes the seed matter, or every seed is the same run.
+	// HashState folds program state into the hash too. The jitter makes the
+	// seed matter, or every seed is the same run.
 	config := sim.Config{
 		Seed:          *seed,
 		MaxEvents:     1_000_000,
-		TraceLevel:    sim.TraceHashEventsAndState,
+		HashState:     true,
 		NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 	}
 	s := pingpong.NewPingPong(config, 0, 1, *rounds)

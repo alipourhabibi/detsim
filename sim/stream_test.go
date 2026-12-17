@@ -30,10 +30,8 @@ func TestStreamsAreIndependent(t *testing.T) {
 		}
 
 		var out []Time
-		for _, e := range s.Trace().Entries() {
-			if e.Kind == EnEvent && e.Event.Kind == EvDeliver {
-				out = append(out, e.Event.At)
-			}
+		for _, e := range recs(s).filter(isDelivery) {
+			out = append(out, e.At)
 		}
 		return out
 	}
@@ -85,7 +83,7 @@ func TestPartitionDoesNotShiftLossStream(t *testing.T) {
 func TestStateFoldOrderIsStable(t *testing.T) {
 	run := func() uint64 {
 		cfg := testConfig(13)
-		cfg.TraceLevel = TraceHashEventsAndState
+		cfg.HashState = true
 		s := New(cfg, ids(9, 3, 7, 1),
 			func(id sys.Addr) sys.Program {
 				peer := n(1)

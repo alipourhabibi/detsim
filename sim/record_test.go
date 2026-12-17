@@ -1,54 +1,10 @@
 package sim
 
 import (
-	"github.com/alipourhabibi/detsim/sys"
-	"strings"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
-
-func TestTraceRingWrapsInOrder(t *testing.T) {
-	tr := NewTrace(TraceHashEvents, 4)
-	for i := range 10 {
-		tr.Record(Event{At: Time(i), Seq: uint64(i)})
-	}
-
-	got := tr.Entries()
-	if len(got) != 4 {
-		t.Fatalf("len(Entries()) = %d, want 4", len(got))
-	}
-	if tr.Len() != len(got) {
-		t.Fatalf("Len() = %d but len(Entries()) = %d", tr.Len(), len(got))
-	}
-	for i, want := range []uint64{6, 7, 8, 9} {
-		if got[i].Event.Seq != want {
-			t.Fatalf("entry %d has seq %d, want %d (ring out of order)",
-				i, got[i].Event.Seq, want)
-		}
-	}
-}
-
-func TestTraceRingNotYetFull(t *testing.T) {
-	tr := NewTrace(TraceHashEvents, 8)
-	for i := range 3 {
-		tr.Record(Event{At: Time(i), Seq: uint64(i)})
-	}
-	if got := tr.Entries(); len(got) != 3 {
-		t.Fatalf("len(Entries()) = %d, want 3", len(got))
-	}
-	if tr.Len() != 3 {
-		t.Fatalf("Len() = %d, want 3", tr.Len())
-	}
-}
-
-func TestTraceKeepAll(t *testing.T) {
-	tr := NewTrace(TraceHashEvents, KeepAll)
-	for i := range 20 {
-		tr.Record(Event{At: Time(i), Seq: uint64(i)})
-	}
-	if got := tr.Entries(); len(got) != 20 {
-		t.Fatalf("len(Entries()) = %d, want 20", len(got))
-	}
-}
 
 type senderAt struct {
 	peer sys.Addr
@@ -186,8 +142,8 @@ func TestRestartOfHealthyNodeTracedOnce(t *testing.T) {
 	if err := s.RunUntil(10); err != nil {
 		t.Fatal(err)
 	}
-	ran := s.Trace().Filter(func(e Entry) bool {
-		return e.Kind == EnEvent && e.Event.Kind == EvRestart
+	ran := recs(s).filter(func(r Record) bool {
+		return r.Kind == RecRestarted || r.Kind == RecHandled
 	})
 	if len(ran) != 0 {
 		t.Fatalf("restart recorded as run %d times, want 0", len(ran))
@@ -208,81 +164,20 @@ func TestDeferredEventKeepsParent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bySeq := map[uint64]Event{}
-	for _, e := range s.Trace().Filter(func(e Entry) bool { return e.Kind == EnEvent }) {
-		bySeq[e.Event.Seq] = e.Event
+	bySeq := map[uint64]Record{}
+	for _, r := range recs(s).filter(func(r Record) bool { return r.Kind == RecHandled }) {
+		bySeq[r.Event] = r
 	}
-	for _, e := range s.Trace().Filter(func(e Entry) bool {
-		return e.Kind == EnEvent && e.Event.Kind == EvDeliver && e.Event.Target == n(0) && e.At == 150
-	}) {
-		if p := bySeq[e.Event.Parent]; p.Kind != EvTimer || p.Target != n(1) {
+	deferred := recs(s).filter(func(r Record) bool {
+		return isDelivery(r) && AddrOf(r.Proc) == n(0) && r.At == 150
+	})
+	if len(deferred) == 0 {
+		t.Fatal("no deferred delivery at resume time")
+	}
+	for _, r := range deferred {
+		if p := bySeq[r.Parent]; p.Name != "timer:t" || AddrOf(p.Proc) != n(1) {
 			t.Fatalf("deferred delivery has parent %+v, want n1's timer", p)
 		}
 	}
 }
-
-// a broadcast to two nodes at the same time is two arrows, not one arrow and
-// a count
-func TestMermaidKeepsBroadcastArrows(t *testing.T) {
-	tr := NewTrace(TraceHashEvents, KeepAll)
-	tr.Record(Event{At: 10, Seq: 1, Kind: EvDeliver, Source: n(0), Target: n(1), Data: msg(1)})
-	tr.Record(Event{At: 10, Seq: 2, Kind: EvDeliver, Source: n(0), Target: n(2), Data: msg(1)})
-	var b strings.Builder
-	if err := tr.Mermaid(&b, ids(0, 1, 2), MermaidOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(b.String(), "n0->>n2") {
-		t.Fatalf("arrow to n2 is missing:\n%s", b.String())
-	}
-}
-
-// the same retry at different times collapses into one arrow and a count
-func TestMermaidCollapsesRetriesOverTime(t *testing.T) {
-	tr := NewTrace(TraceHashEvents, KeepAll)
-	for i := range 3 {
-		tr.Record(Event{At: Time(10 * (i + 1)), Seq: uint64(i + 1), Kind: EvDeliver, Source: n(0), Target: n(1), Data: msg(1)})
-	}
-	var b strings.Builder
-	if err := tr.Mermaid(&b, ids(0, 1), MermaidOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	out := b.String()
-	if n := strings.Count(out, "n0->>n1"); n != 1 {
-		t.Fatalf("%d arrows, want 1:\n%s", n, out)
-	}
-	if !strings.Contains(out, "x3") {
-		t.Fatalf("no x3 count:\n%s", out)
-	}
-}
-
-// a span closes when its timer fires, not only when it is cancelled
-func TestMermaidSpanClosesWhenTimerFires(t *testing.T) {
-	tr := NewTrace(TraceHashEvents, KeepAll)
-	tr.Note(EnTimerSet, 10, n(1), "lease", 1)
-	tr.Record(Event{At: 50, Seq: 2, Kind: EvTimer, Target: n(1), Source: "", Name: "lease"})
-	var b strings.Builder
-	if err := tr.Mermaid(&b, ids(0, 1), MermaidOpts{SpanTimer: "lease"}); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(b.String(), "deactivate n1") {
-		t.Fatalf("span never closed:\n%s", b.String())
-	}
-}
-
-// faults belong to no node, so they must not show up in node 0's lane
-func TestLanesFaultNotInNodeZero(t *testing.T) {
-	tr := NewTrace(TraceHashEvents, KeepAll)
-	tr.Record(Event{At: 10, Seq: 1, Kind: EvFault, Target: "", Source: "", Fault: NewPauseFault(n(1), 5)})
-	var b strings.Builder
-	if err := tr.Lanes(&b, ids(0, 1)); err != nil {
-		t.Fatal(err)
-	}
-	line := strings.Split(strings.TrimSpace(b.String()), "\n")[1]
-	if !strings.Contains(line, "fault") || !strings.Contains(line, "paused") {
-		t.Fatalf("fault line is %q, want the fault text", line)
-	}
-}
-
 func (*senderAt) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
-
-func (namedTimer) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}

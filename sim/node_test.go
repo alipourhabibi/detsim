@@ -3,8 +3,9 @@ package sim
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/alipourhabibi/detsim/sys"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 type bootRecorder struct {
@@ -297,7 +298,7 @@ func TestRestartOfHealthyNodeIsTracedNotFatal(t *testing.T) {
 		t.Fatalf("status = %v, want Healthy", got)
 	}
 
-	dropped := s.Trace().Filter(func(e Entry) bool { return e.Kind == EnDropped })
+	dropped := recs(s).filter(func(r Record) bool { return r.Kind == RecDropped })
 	if len(dropped) == 0 {
 		t.Fatal("restart of a healthy node left no trace entry")
 	}

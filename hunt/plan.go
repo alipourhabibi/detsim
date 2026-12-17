@@ -1,18 +1,20 @@
-package sim
+package hunt
 
 import (
-	"github.com/alipourhabibi/detsim/sys"
-
 	"cmp"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"strings"
+
+	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 // Scheduled is one fault at one time
 type Scheduled struct {
-	At    Time
-	Fault Fault
+	At    sim.Time
+	Fault sim.Fault
 }
 
 // Plan is a complete fault schedule, drawn before the run starts.
@@ -21,11 +23,8 @@ type Plan struct {
 	Buggify []string // buggifies on for this run. Sorted.
 }
 
-func (p *Plan) Apply(s *Sim) {
-	if s.started {
-		panic("sim: Plan.Apply after Start: buggify would miss the first OnRestart")
-	}
-	s.setBuggify(p.Buggify)
+func (p *Plan) Apply(s *sim.Sim) {
+	s.SetBuggify(p.Buggify)
 	for _, f := range p.Faults {
 		s.ScheduleFault(f.At, f.Fault)
 	}
@@ -60,9 +59,9 @@ func (p *Plan) String() string {
 
 // describes the shape of a generated schedule.
 type PlanConfig struct {
-	Until   Time     // generate faults up to this instant
-	MeanGap Duration // average spacing; smaller means more chaos
-	MaxDown int      // never crash or isolate more than this many at once
+	Until   sim.Time     // generate faults up to this instant
+	MeanGap sim.Duration // average spacing; smaller means more chaos
+	MaxDown int          // never crash or isolate more than this many at once
 	Weights Weights
 
 	// MaxDowntime is the longest a crashed node stays down. Each crash picks a
@@ -71,10 +70,10 @@ type PlanConfig struct {
 	// Keep it larger than MeanGap. Then a node is often still down when the
 	// next fault arrives, so failures overlap. Two nodes down at once finds
 	// bugs that two nodes down one after the other never will.
-	MaxDowntime Duration
-	MaxPause    Duration // longest a pause lasts
-	WipeChance  int64    // 1 in N crashes also wipes the disk; 0 means never
-	MaxDropPPM  uint32   // worst loss a drop-link fault can set, in PPM
+	MaxDowntime sim.Duration
+	MaxPause    sim.Duration // longest a pause lasts
+	WipeChance  int64        // 1 in N crashes also wipes the disk; 0 means never
+	MaxDropPPM  uint32       // worst loss a drop-link fault can set, in PPM
 
 	// Buggify is every buggify point the protocol has.
 	// A name not in this list can never be turned on.
@@ -209,7 +208,7 @@ func (w Weights) table() ([]weightedKind, int) {
 }
 
 // pick draws one kind from the table.
-func pick(r Rand, table []weightedKind, total int) faultKind {
+func pick(r sim.Rand, table []weightedKind, total int) faultKind {
 	x := int(r.Int64N(int64(total)))
 	for _, e := range table {
 		if x < e.upTo {
@@ -224,7 +223,7 @@ func pick(r Rand, table []weightedKind, total int) faultKind {
 // r must be a fresh stream derived from streamFault. Nothing here reads the
 // live Sim: the generator maintains its own list of which nodes are down,
 // because we do not want it to depend on a running sim
-func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
+func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r sim.Rand) *Plan {
 	cfg.setDefaults()
 	cfg.validate()
 	if len(nodes) == 0 {
@@ -241,7 +240,7 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
 	}
 
 	// list of nodes and when they come back
-	downUntil := map[sys.Addr]Time{}
+	downUntil := map[sys.Addr]sim.Time{}
 	// isolated nodes stay cut off until a heal-all, and count toward MaxDown
 	isolated := map[sys.Addr]bool{}
 	out := func() map[sys.Addr]bool {
@@ -252,7 +251,7 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
 		return m
 	}
 
-	for at := Time(0); ; {
+	for at := sim.Time(0); ; {
 		at = at.Add(nextGap(r, cfg.MeanGap))
 		if at >= cfg.Until {
 			break
@@ -267,7 +266,7 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
 
 		switch pick(r, table, total) {
 		case kindCrash:
-			downtime := Duration(1 + r.Int64N(int64(cfg.MaxDowntime)))
+			downtime := sim.Duration(1 + r.Int64N(int64(cfg.MaxDowntime)))
 			// always draw, so WipeChance doesn't shift the draws after it
 			roll := r.Int64N(max(cfg.WipeChance, 1))
 			wipe := cfg.WipeChance > 0 && roll == 0 // disk loss is rare
@@ -280,24 +279,24 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
 				continue // crashing an isolated node takes no one new out
 			}
 			p.Faults = append(p.Faults,
-				Scheduled{at, NewCrashFault(node, wipe, downtime)})
+				Scheduled{at, sim.NewCrashFault(node, wipe, downtime)})
 			downUntil[node] = at.Add(downtime)
 
 		case kindPause:
-			duration := Duration(1 + r.Int64N(int64(cfg.MaxPause)))
+			duration := sim.Duration(1 + r.Int64N(int64(cfg.MaxPause)))
 			node, ok := pickNode(r, sorted, downMap(downUntil))
 			if !ok {
 				continue
 			}
 			p.Faults = append(p.Faults,
-				Scheduled{at, NewPauseFault(node, duration)})
+				Scheduled{at, sim.NewPauseFault(node, duration)})
 
 		case kindPartition:
 			a, b, ok := splitNodes(r, sorted)
 			if !ok {
 				continue
 			}
-			p.Faults = append(p.Faults, Scheduled{at, NewPartitionFault(a, b)})
+			p.Faults = append(p.Faults, Scheduled{at, sim.NewPartitionFault(a, b)})
 
 		case kindIsolate:
 			o := out()
@@ -305,7 +304,7 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
 			if !ok || len(o) >= cfg.MaxDown {
 				continue
 			}
-			p.Faults = append(p.Faults, Scheduled{at, NewIsolateFault(node)})
+			p.Faults = append(p.Faults, Scheduled{at, sim.NewIsolateFault(node)})
 			isolated[node] = true
 
 		case kindDropLink:
@@ -315,10 +314,10 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
 				continue
 			}
 			p.Faults = append(p.Faults,
-				Scheduled{at, NewDropLinkFault(from, to, ppm)})
+				Scheduled{at, sim.NewDropLinkFault(from, to, ppm)})
 
 		case kindHeal:
-			p.Faults = append(p.Faults, Scheduled{at, NewHealFault(0)})
+			p.Faults = append(p.Faults, Scheduled{at, sim.NewHealFault(0)})
 			clear(isolated)
 		}
 	}
@@ -330,7 +329,7 @@ func GeneratePlan(cfg PlanConfig, nodes []sys.Addr, seed uint64, r Rand) *Plan {
 }
 
 // return the down nodes with a map of node: true
-func downMap(downUntil map[sys.Addr]Time) map[sys.Addr]bool {
+func downMap(downUntil map[sys.Addr]sim.Time) map[sys.Addr]bool {
 	out := make(map[sys.Addr]bool, len(downUntil))
 	for id := range downUntil {
 		out[id] = true
@@ -342,7 +341,7 @@ func downMap(downUntil map[sys.Addr]Time) map[sys.Addr]bool {
 //
 // Returns false when every node is excluded; the caller skips that fault rather
 // than forcing one, so the draw count stays independent of cluster state.
-func pickNode(r Rand, nodes []sys.Addr, exclude map[sys.Addr]bool) (sys.Addr, bool) {
+func pickNode(r sim.Rand, nodes []sys.Addr, exclude map[sys.Addr]bool) (sys.Addr, bool) {
 	avail := make([]sys.Addr, 0, len(nodes))
 	for _, id := range nodes {
 		if !exclude[id] {
@@ -356,7 +355,7 @@ func pickNode(r Rand, nodes []sys.Addr, exclude map[sys.Addr]bool) (sys.Addr, bo
 }
 
 // pickPair chooses a distinct ordered pair for directed link faults.
-func pickPair(r Rand, nodes []sys.Addr) (sys.Addr, sys.Addr, bool) {
+func pickPair(r sim.Rand, nodes []sys.Addr) (sys.Addr, sys.Addr, bool) {
 	if len(nodes) < 2 {
 		return "", "", false
 	}
@@ -372,7 +371,7 @@ func pickPair(r Rand, nodes []sys.Addr) (sys.Addr, sys.Addr, bool) {
 //
 // Group sizes are drawn first, then membership by shuffle. Both groups are
 // sorted so two equivalent splits compare equal.
-func splitNodes(r Rand, nodes []sys.Addr) ([]sys.Addr, []sys.Addr, bool) {
+func splitNodes(r sim.Rand, nodes []sys.Addr) ([]sys.Addr, []sys.Addr, bool) {
 	n := len(nodes)
 	if n < 2 {
 		return nil, nil, false
@@ -389,7 +388,7 @@ func splitNodes(r Rand, nodes []sys.Addr) ([]sys.Addr, []sys.Addr, bool) {
 }
 
 // shuffled returns a Fisher-Yates shuffle of in, leaving in untouched.
-func shuffled(r Rand, in []sys.Addr) []sys.Addr {
+func shuffled(r sim.Rand, in []sys.Addr) []sys.Addr {
 	out := slices.Clone(in)
 	for i := len(out) - 1; i > 0; i-- {
 		j := int(r.Int64N(int64(i + 1)))
@@ -407,12 +406,42 @@ func shuffled(r Rand, in []sys.Addr) []sys.Addr {
 //
 // It always draws 4 random numbers, even when it does not need the 4th. If it
 // drew only sometimes, the same seed would give a different plan.
-func nextGap(r Rand, mean Duration) Duration {
+func nextGap(r sim.Rand, mean sim.Duration) sim.Duration {
 	m := int64(mean)
 	g := (r.Int64N(m) + r.Int64N(m) + r.Int64N(m)) / 2
 
 	if r.Int64N(20) == 0 {
 		g *= 10
 	}
-	return Duration(max(1, g))
+	return sim.Duration(max(1, g))
+}
+
+// pickBuggify decides which points are on for this run.
+//
+// r here is the buggify stream, not the fault stream.
+func pickBuggify(seed uint64, names []string, percent int) []string {
+	if percent < 0 || percent > 100 {
+		panic(fmt.Sprintf("sim: BuggifyPercent must be 0..100, got %d", percent))
+	}
+
+	if percent == 0 || len(names) == 0 {
+		return nil
+	}
+
+	var on []string
+	for _, name := range names {
+		if buggifyOn(seed, name, percent) {
+			on = append(on, name)
+		}
+	}
+
+	slices.Sort(on)
+	return on
+}
+
+// buggifyOn is the yes or no for one point.
+func buggifyOn(seed uint64, name string, percent int) bool {
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%d/%s", seed, name)
+	return h.Sum64()%100 < uint64(percent)
 }

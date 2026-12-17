@@ -36,3 +36,31 @@ func TestProtocolsDontImportSim(t *testing.T) {
 		}
 	}
 }
+
+// sim is the kernel: trace and hunt are built on it, never the other way.
+func TestSimImportsNoTraceOrHunt(t *testing.T) {
+	for _, p := range deps(t, module+"/sim") {
+		if p == module+"/trace" || p == module+"/hunt" {
+			t.Errorf("sim depends on %s", p)
+		}
+	}
+}
+
+// Only cmd/ may import os, so everything else builds for GOOS=js.
+func TestOnlyCmdImportsOS(t *testing.T) {
+	out, err := exec.Command("go", "list", "-f", `{{.ImportPath}} {{join .Imports " "}}`, module+"/...").Output()
+	if err != nil {
+		t.Skipf("go list: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		pkg, imports, _ := strings.Cut(line, " ")
+		if strings.HasPrefix(pkg, module+"/cmd/") {
+			continue
+		}
+		for _, imp := range strings.Fields(imports) {
+			if imp == "os" {
+				t.Errorf("%s imports os", pkg)
+			}
+		}
+	}
+}

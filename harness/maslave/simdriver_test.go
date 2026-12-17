@@ -32,7 +32,7 @@ func TestMasterPingerDeterminism(t *testing.T) {
 		config := sim.Config{
 			Seed:          seed,
 			MaxEvents:     1_000_000,
-			TraceLevel:    sim.TraceHashEventsAndState,
+			HashState:     true,
 			NetworkConfig: sim.NetworkConfig{Delay: sim.DelaySpec{Kind: sim.DelayUniform, Spread: 20 * sim.Millisecond}},
 		}
 		s := NewMasterSlavePinger(config, masterID, slaveIDs())

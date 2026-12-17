@@ -1,4 +1,4 @@
-package sim
+package hunt
 
 import (
 	"cmp"
@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alipourhabibi/detsim/sim"
 	"github.com/alipourhabibi/detsim/sys"
 )
 
@@ -55,8 +56,8 @@ type Op struct {
 	Kind string // your name for it: "acquire", "read", "write"
 	Key  uint64 // whatever you match replies by: an attempt or request number
 
-	Invoked  Time // when the client sent it
-	Returned Time // when the answer came back. Zero unless Outcome is Ok
+	Invoked  sim.Time // when the client sent it
+	Returned sim.Time // when the answer came back. Zero unless Outcome is Ok
 	Outcome  Outcome
 
 	Value any // optional. The argument or result, for checkers that need it
@@ -81,7 +82,7 @@ type History struct {
 
 type crash struct {
 	client sys.Addr
-	at     Time
+	at     sim.Time
 }
 
 type opKey struct {
@@ -89,8 +90,18 @@ type opKey struct {
 	key    uint64
 }
 
-func newHistory() *History {
+// NewHistory gives an empty history. Put it in Config.Observers, so it sees
+// machines crash.
+func NewHistory() *History {
 	return &History{open: map[opKey]int{}}
+}
+
+// Observe abandons a client's open operations when its machine crashes. The
+// client is the machine: a history is about whole machines for now.
+func (h *History) Observe(r sim.Record) {
+	if r.Kind == sim.RecMachineCrash {
+		h.abandonClient(sys.Addr(r.Name), r.At)
+	}
 }
 
 // Invoke records that a node started an operation.
@@ -102,7 +113,7 @@ func newHistory() *History {
 // Reusing a key that is still open abandons the old one first. That is almost
 // always what you want: a client that reuses a request number has given up on
 // the first.
-func (h *History) Invoke(at Time, node sys.Addr, kind string, key uint64) {
+func (h *History) Invoke(at sim.Time, node sys.Addr, kind string, key uint64) {
 	if _, dup := h.open[opKey{node, key}]; dup {
 		h.Abandon(node, key)
 	}
@@ -121,7 +132,7 @@ func (h *History) Invoke(at Time, node sys.Addr, kind string, key uint64) {
 
 // InvokeValue is Invoke with an argument attached, for checkers that need to
 // know what was written or read.
-func (h *History) InvokeValue(at Time, client sys.Addr, kind string, key uint64, v any) {
+func (h *History) InvokeValue(at sim.Time, client sys.Addr, kind string, key uint64, v any) {
 	h.Invoke(at, client, kind, key)
 	h.ops[len(h.ops)-1].Value = v
 }
@@ -131,7 +142,7 @@ func (h *History) InvokeValue(at Time, client sys.Addr, kind string, key uint64,
 // A reply with no matching open operation is ignored. That happens when an
 // answer to an abandoned request finally turns up, and a protocol with a
 // fencing check throws those away too.
-func (h *History) Complete(at Time, client sys.Addr, key uint64) {
+func (h *History) Complete(at sim.Time, client sys.Addr, key uint64) {
 	i, ok := h.open[opKey{client, key}]
 	if !ok {
 		return
@@ -142,7 +153,7 @@ func (h *History) Complete(at Time, client sys.Addr, key uint64) {
 }
 
 // CompleteValue is Complete with a result attached.
-func (h *History) CompleteValue(at Time, client sys.Addr, key uint64, v any) {
+func (h *History) CompleteValue(at sim.Time, client sys.Addr, key uint64, v any) {
 	i, ok := h.open[opKey{client, key}]
 	if !ok {
 		return
@@ -167,10 +178,10 @@ func (h *History) Abandon(client sys.Addr, key uint64) {
 // abandonClient marks every open operation of one client Unknown, and notes
 // the crash so Spans can end the client's windows there.
 //
-// The sim calls this when a node crashes. The client's memory is gone, so it
+// Observe calls this when a machine crashes. The client's memory is gone, so it
 // can never match a reply again, and anything it was waiting for is now
 // unknowable
-func (h *History) abandonClient(client sys.Addr, at Time) {
+func (h *History) abandonClient(client sys.Addr, at sim.Time) {
 	h.crashes = append(h.crashes, crash{client, at})
 	for k, i := range h.open {
 		if k.client == client {
@@ -230,9 +241,9 @@ func (h *History) String() string {
 // opens a span and which kind closes it. The rest works for any protocol.
 type Span struct {
 	Client sys.Addr
-	From   Time
-	To     Time // when it ended, or the end of the run
-	Op     Op   // the operation that opened it
+	From   sim.Time
+	To     sim.Time // when it ended, or the end of the run
+	Op     Op       // the operation that opened it
 
 	// Closed is false when the span ran to the end of the run with no close
 	// or crash. To can't tell this alone: a close at the very last instant
@@ -263,7 +274,7 @@ type Span struct {
 //	try both ways   ask whether any combination of happened and not-happened
 //	                is legal. The search is exponential in the number of
 //	                Unknowns, which is what a linearizability checker does
-func (h *History) Spans(open, close string, endOfRun Time) []Span {
+func (h *History) Spans(open, close string, endOfRun sim.Time) []Span {
 	var out []Span
 	for i, o := range h.ops {
 		if o.Kind != open || o.Outcome != Ok {

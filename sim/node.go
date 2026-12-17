@@ -6,6 +6,7 @@ package sim
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/alipourhabibi/detsim/sys"
 )
@@ -84,6 +85,7 @@ type node struct {
 	// is part of the identity, so the random stream and records of a restarted
 	// machine differ from the last life's.
 	incarnation uint64
+	ident       string // n0@2, cached: every record about this machine names it
 	rand        *procStream
 
 	// epoch increments on crash and again on restart. Every event carries the
@@ -109,12 +111,14 @@ func newNode(id sys.Addr, f NodeFactory, st Store) *node {
 		timers:      map[string]uint64{},
 		storage:     st,
 		incarnation: 1,
+		ident:       identity(id, 1),
 	}
 }
 
-// identity is the address with the incarnation: n0@2.
-func (n *node) identity() string {
-	return fmt.Sprintf("%s@%d", n.id, n.incarnation)
+// identity is the address with the incarnation after the machine segment:
+// n0@2.
+func identity(machine sys.Addr, incarnation uint64) string {
+	return string(machine) + "@" + strconv.FormatUint(incarnation, 10)
 }
 
 // NodeFactory builds a node's program from scratch. It is called once at Start
@@ -170,6 +174,7 @@ func (n *node) reboot() bool {
 		panic(fmt.Sprintf("sim: node %s epoch %d is odd after restart", n.id, n.epoch))
 	}
 	n.incarnation++
+	n.ident = identity(n.id, n.incarnation)
 	n.status = Healthy
 	return true
 }

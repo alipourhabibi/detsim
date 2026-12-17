@@ -3,9 +3,11 @@ package lockserver
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/alipourhabibi/detsim/hunt"
 	"github.com/alipourhabibi/detsim/protocol/lockserver"
 	"github.com/alipourhabibi/detsim/sim"
 	"github.com/alipourhabibi/detsim/sys"
@@ -151,7 +153,7 @@ func (d *ServerDriver) OnMessage(ctx sys.Ctx, from sys.Addr, data []byte) {
 type ClientDriver struct {
 	node    *lockserver.Client
 	turn    *sys.Turn
-	history *sim.History
+	history *hunt.History
 	sim     *sim.Sim // history uses sim time, not the node clock, which can be skewed
 }
 
@@ -220,6 +222,8 @@ type Cluster struct {
 	server  *ServerDriver
 	clients map[sys.Addr]*ClientDriver
 
+	history *hunt.History
+
 	leaseMs int64 // needed by CheckHistory to tell a leak from a truncated run
 }
 
@@ -268,6 +272,7 @@ func Build(cfg sim.Config, clientCount int, retryMs, holdMs int64) *Cluster {
 		Server:  Addr(serverID),
 		Clients: clientIDs,
 		clients: map[sys.Addr]*ClientDriver{},
+		history: hunt.NewHistory(),
 		leaseMs: holdMs,
 	}
 
@@ -287,12 +292,15 @@ func Build(cfg sim.Config, clientCount int, retryMs, holdMs int64) *Cluster {
 			node: lockserver.NewClient(ID(id), serverID, retryMs, holdMs,
 				&transport{turn}, &timers{turn, c.Sim.Workload()}, &storage{turn}, &injector{turn}),
 			turn:    turn,
-			history: c.Sim.History(),
+			history: c.history,
 			sim:     c.Sim,
 		}
 		c.clients[id] = d
 		return d
 	}
+
+	// the history watches for crashes, which end a client's open operations
+	cfg.Observers = append(slices.Clone(cfg.Observers), c.history)
 
 	opts := []sim.Option{sim.WithFactory(Addr(serverID), serverFactory)}
 	c.Sim = sim.New(cfg, ids, clientFactory, opts...)
@@ -300,6 +308,11 @@ func Build(cfg sim.Config, clientCount int, retryMs, holdMs int64) *Cluster {
 	c.Sim.AddInvariant(c.checkMutualExclusion)
 
 	return c
+}
+
+// History is what the clients saw.
+func (c *Cluster) History() *hunt.History {
+	return c.history
 }
 
 func (c *Cluster) checkMutualExclusion(*sim.Sim) error {
@@ -313,9 +326,9 @@ func (c *Cluster) checkMutualExclusion(*sim.Sim) error {
 
 func (c *Cluster) CheckHistory() error {
 	now := c.Sim.Now()
-	spans := c.Sim.History().Spans(opAcquire, opRelease, now)
+	spans := c.history.Spans(opAcquire, opRelease, now)
 
-	if a, b, found := sim.Overlapping(spans); found {
+	if a, b, found := hunt.Overlapping(spans); found {
 		return fmt.Errorf("client %s held the lock from t=%d (op%d) while "+
 			"client %s was granted it at t=%d (op%d)",
 			a.Client, a.From, a.Op.ID, b.Client, b.From, b.Op.ID)
@@ -324,7 +337,7 @@ func (c *Cluster) CheckHistory() error {
 	// A grant is a leak only if the client had time to release and did not
 	cutoff := now.Add(-sim.Duration(c.leaseMs) * sim.Millisecond)
 
-	for _, s := range sim.Unclosed(spans) {
+	for _, s := range hunt.Unclosed(spans) {
 		if s.From > cutoff {
 			continue // OK as still within its lease when the run ended
 		}
@@ -348,8 +361,8 @@ func (c *Cluster) CheckLiveness(budget sim.Duration) error {
 	}
 
 	// Was the lock granted to anyone after healing?
-	for _, op := range c.Sim.History().Ops() {
-		if op.Kind == opAcquire && op.Outcome == sim.Ok && op.Returned > before {
+	for _, op := range c.history.Ops() {
+		if op.Kind == opAcquire && op.Outcome == hunt.Ok && op.Returned > before {
 			return nil
 		}
 	}

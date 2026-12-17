@@ -1,8 +1,6 @@
 package sim
 
 import (
-	"fmt"
-	"hash/fnv"
 	"slices"
 
 	"github.com/alipourhabibi/detsim/sys"
@@ -24,12 +22,17 @@ func (s *Sim) buggify(node sys.Addr, name string) bool {
 	}
 
 	s.buggifyFired[name]++
-	s.trace.Note(EnBuggify, s.now, node, name, s.current)
+	s.emit(Record{Kind: RecBuggify, Proc: s.node(node).ident, Name: name})
 	return true
 }
 
 // setBuggify turns on the points the Plan chose. Called by Plan.Apply.
-func (s *Sim) setBuggify(names []string) {
+// SetBuggify replaces the set of buggify points that are on. Call it before
+// Start, or the first OnStart misses them.
+func (s *Sim) SetBuggify(names []string) {
+	if s.started {
+		panic("sim: SetBuggify after Start: buggify would miss the first OnStart")
+	}
 	clear(s.buggifyOn)
 	for _, n := range names {
 		s.buggifyOn[n] = true
@@ -69,34 +72,4 @@ func (s *Sim) BuggifyCounts() []BuggifyCount {
 		}
 	})
 	return out
-}
-
-// pickBuggify decides which points are on for this run.
-//
-// r here is the buggify stream, not the fault stream.
-func pickBuggify(seed uint64, names []string, percent int) []string {
-	if percent < 0 || percent > 100 {
-		panic(fmt.Sprintf("sim: BuggifyPercent must be 0..100, got %d", percent))
-	}
-
-	if percent == 0 || len(names) == 0 {
-		return nil
-	}
-
-	var on []string
-	for _, name := range names {
-		if buggifyOn(seed, name, percent) {
-			on = append(on, name)
-		}
-	}
-
-	slices.Sort(on)
-	return on
-}
-
-// buggifyOn is the yes or no for one point.
-func buggifyOn(seed uint64, name string, percent int) bool {
-	h := fnv.New64a()
-	fmt.Fprintf(h, "%d/%s", seed, name)
-	return h.Sum64()%100 < uint64(percent)
 }

@@ -1,9 +1,10 @@
 package sim
 
 import (
-	"github.com/alipourhabibi/detsim/sys"
 	"math"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 // seqN reads a message's sequence number, written with msg.
@@ -38,8 +39,8 @@ type sink struct {
 
 type sendResult struct {
 	s        *Sim
-	sends    []Entry
-	delivers []Entry
+	sends    []Record
+	delivers []Record
 }
 
 // setupSend wires a sender and a sink and schedules the bootstrap timer, but
@@ -59,8 +60,7 @@ func setupSend(
 	cfg := Config{
 		Seed:          seed,
 		MaxEvents:     10_000_000,
-		TraceLevel:    TraceHashEvents,
-		TraceKeep:     KeepAll,
+		Observers:     []Observer{&recorder{}},
 		NetworkConfig: nc,
 	}
 	s := New(cfg, []sys.Addr{from, to},
@@ -78,12 +78,11 @@ func setupSend(
 func collect(s *Sim, from, to sys.Addr) sendResult {
 	return sendResult{
 		s: s,
-		sends: s.Trace().Filter(func(e Entry) bool {
-			return e.Kind == EnSent && e.Event.Source == from && e.Event.Target == to
+		sends: recs(s).filter(func(r Record) bool {
+			return r.Kind == RecSent && AddrOf(r.Proc) == from && AddrOf(r.Peer) == to
 		}),
-		delivers: s.Trace().Filter(func(e Entry) bool {
-			return e.Kind == EnEvent && e.Event.Kind == EvDeliver &&
-				e.Event.Source == from && e.Event.Target == to
+		delivers: recs(s).filter(func(r Record) bool {
+			return isDelivery(r) && AddrOf(r.Peer) == from && AddrOf(r.Proc) == to
 		}),
 	}
 }
@@ -249,17 +248,17 @@ func TestNetworkDelayWithinBounds(t *testing.T) {
 		t.Fatalf("sends %d, delivers %d", len(r.sends), len(r.delivers))
 	}
 
-	// Match on payload, not Seq: an EnSent entry has no scheduled Seq of its
+	// Match on payload, not Seq: a sent record has no scheduled Seq of its
 	// own, and Parent points at the timer that caused the send, not the send.
 	sentAt := make(map[uint64]Time, total)
 	for _, e := range r.sends {
-		sentAt[seqN(e.Event.Data)] = e.At
+		sentAt[seqN(e.Data)] = e.At
 	}
 
 	var sum Time
 	minD, maxD := Time(math.MaxInt64), Time(math.MinInt64)
 	for _, d := range r.delivers {
-		n := seqN(d.Event.Data)
+		n := seqN(d.Data)
 		at, ok := sentAt[n]
 		if !ok {
 			t.Fatalf("delivery of seq %d has no matching send", n)
@@ -294,7 +293,7 @@ func TestAsymmetricPartitionBlocksOneDirection(t *testing.T) {
 	// The 2->1 link is blocked in both runs; the runs differ only in which
 	// way the traffic flows.
 	fwdSim := setupSend(t, nc, 10, a, b, total, interval)
-	fwdSim.InjectFault(blockLinkFault{From: b, To: a})
+	fwdSim.InjectFault(BlockLinkFault{From: b, To: a})
 	if err := fwdSim.RunUntilQuiescent(); err != nil {
 		t.Fatalf("forward run failed: %v", err)
 	}
@@ -305,7 +304,7 @@ func TestAsymmetricPartitionBlocksOneDirection(t *testing.T) {
 	}
 
 	revSim := setupSend(t, nc, 10, b, a, total, interval)
-	revSim.InjectFault(blockLinkFault{From: b, To: a})
+	revSim.InjectFault(BlockLinkFault{From: b, To: a})
 	if err := revSim.RunUntilQuiescent(); err != nil {
 		t.Fatalf("reverse run failed: %v", err)
 	}
@@ -330,7 +329,7 @@ func TestFIFOModePreservesOrder(t *testing.T) {
 
 	last := -1
 	for i, d := range r.delivers {
-		n := int(seqN(d.Event.Data))
+		n := int(seqN(d.Data))
 		if n <= last {
 			t.Fatalf("out of order at position %d: seq %d after %d", i, n, last)
 		}
@@ -346,7 +345,7 @@ func TestReorderingModeActuallyReorders(t *testing.T) {
 
 	inversions, last := 0, -1
 	for _, d := range r.delivers {
-		n := int(seqN(d.Event.Data))
+		n := int(seqN(d.Data))
 		if n <= last {
 			inversions++
 		}

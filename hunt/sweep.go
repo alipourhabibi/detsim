@@ -1,4 +1,4 @@
-package sim
+package hunt
 
 import (
 	"cmp"
@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+
+	"github.com/alipourhabibi/detsim/sim"
 )
 
 var ErrNotReproduced = errors.New("sim: failure did not reproduce")
@@ -16,7 +18,7 @@ type Failure[T any] struct {
 	Seed uint64
 	Plan *Plan
 	Err  error
-	Sim  *Sim // trace intact for Dump
+	Sim  *sim.Sim // run again with record true, for a trace
 	Ctx  T
 }
 
@@ -33,16 +35,16 @@ func (f *Failure[T]) String() string {
 // for the saving the failed one.
 //
 // build must return a Sim that is not started. Sweep starts it, so the caller
-// cannot get two things wrong: the plan is applied before Start, and no trace
-// is kept while sweeping. Only pass or fail matters there. The lowest failing
-// seed runs once more with the trace the caller's Config asks for, so
-// Failure.Sim has the whole story.
+// cannot get the order wrong: the plan is applied before Start. record is false
+// while sweeping: only pass or fail matters there, so build should attach no
+// recorder. The lowest failing seed runs once more with record true, so
+// Failure.Sim and Failure.Ctx have the whole story.
 func Sweep[T any](
 	from uint64,
 	to uint64,
-	gen func(seed uint64, r Rand) *Plan,
-	build func(seed uint64) (*Sim, T),
-	check func(s *Sim, ctx T) error,
+	gen func(seed uint64, r sim.Rand) *Plan,
+	build func(seed uint64, record bool) (*sim.Sim, T),
+	check func(s *sim.Sim, ctx T) error,
 ) (*Failure[T], []SeedFailure) {
 
 	if to <= from {
@@ -68,14 +70,11 @@ func Sweep[T any](
 		go func() {
 			defer wg.Done()
 			for seed := range seeds {
-				r := NewStream(seed, StreamFault)
+				r := sim.NewStream(seed, sim.StreamFault)
 				plan := gen(seed, r)
-				s, ctx := build(seed)
-				if s.started {
-					panic("sim: Sweep build must return a Sim that is not started")
-				}
-				s.trace = NewTrace(s.cfg.TraceLevel, 0) // hash only
-				s.StartWith(plan)
+				s, ctx := build(seed, false)
+				plan.Apply(s)
+				s.Start()
 				if err := check(s, ctx); err != nil {
 					fails <- &Failure[T]{
 						Seed: seed,
@@ -114,8 +113,9 @@ func Sweep[T any](
 
 	if best != nil {
 		// Again, with the trace kept, for the report.
-		best.Sim, best.Ctx = build(best.Seed)
-		best.Sim.StartWith(best.Plan)
+		best.Sim, best.Ctx = build(best.Seed, true)
+		best.Plan.Apply(best.Sim)
+		best.Sim.Start()
 		if err := check(best.Sim, best.Ctx); err != nil {
 			best.Err = err
 		} else {

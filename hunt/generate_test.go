@@ -1,9 +1,11 @@
-package sim
+package hunt
 
 import (
-	"github.com/alipourhabibi/detsim/sys"
 	"slices"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 func testPlanConfig() PlanConfig {
@@ -22,7 +24,7 @@ var testNodes = ids(0, 1, 2, 3, 4)
 // countingRand counts how many times a stream is drawn from. The number of
 // draws must depend on the seed only, never on what is happening in the plan.
 type countingRand struct {
-	inner Rand
+	inner sim.Rand
 	draws int
 }
 
@@ -33,7 +35,7 @@ func (c *countingRand) Int64N(n int64) int64 {
 
 // plan builds a plan for one seed, both streams from that seed.
 func plan(cfg PlanConfig, nodes []sys.Addr, seed uint64) *Plan {
-	return GeneratePlan(cfg, nodes, seed, NewStream(seed, StreamFault))
+	return GeneratePlan(cfg, nodes, seed, sim.NewStream(seed, sim.StreamFault))
 }
 
 func TestGeneratePlanIsDeterministic(t *testing.T) {
@@ -80,7 +82,7 @@ func TestGeneratePlanDrawCountIsStateIndependent(t *testing.T) {
 	count := func(maxDown int) int {
 		cfg := testPlanConfig()
 		cfg.MaxDown = maxDown
-		r := &countingRand{inner: NewStream(99, StreamFault)}
+		r := &countingRand{inner: sim.NewStream(99, sim.StreamFault)}
 		GeneratePlan(cfg, testNodes, 99, r)
 		return r.draws
 	}
@@ -113,7 +115,7 @@ func TestPickNodeDrawsOnceRegardless(t *testing.T) {
 		{n(0): true, n(1): true},
 		{n(0): true, n(1): true, n(2): true, n(3): true, n(4): true}, // nothing available
 	} {
-		r := &countingRand{inner: NewStream(1, StreamFault)}
+		r := &countingRand{inner: sim.NewStream(1, sim.StreamFault)}
 		pickNode(r, testNodes, exclude)
 		if r.draws > 1 {
 			t.Fatalf("pickNode made %d draws with %d excluded, want at most 1",
@@ -123,7 +125,7 @@ func TestPickNodeDrawsOnceRegardless(t *testing.T) {
 }
 
 func TestNextGapAlwaysDrawsFourTimes(t *testing.T) {
-	r := &countingRand{inner: NewStream(1, StreamFault)}
+	r := &countingRand{inner: sim.NewStream(1, sim.StreamFault)}
 	nextGap(r, 100)
 	if r.draws != 4 {
 		t.Fatalf("nextGap made %d draws, want exactly 4", r.draws)
@@ -140,14 +142,14 @@ func TestGeneratePlanRespectsMaxDown(t *testing.T) {
 	for seed := uint64(1); seed <= 50; seed++ {
 		p := plan(cfg, testNodes, seed)
 
-		downUntil := map[sys.Addr]Time{}
+		downUntil := map[sys.Addr]sim.Time{}
 		for _, f := range p.Faults {
 			for id, until := range downUntil {
 				if until <= f.At {
 					delete(downUntil, id)
 				}
 			}
-			c, ok := f.Fault.(crashFault)
+			c, ok := f.Fault.(sim.CrashFault)
 			if !ok {
 				continue
 			}
@@ -169,7 +171,7 @@ func TestZeroWeightKindNeverGenerated(t *testing.T) {
 	for seed := uint64(1); seed <= 50; seed++ {
 		p := plan(cfg, testNodes, seed)
 		for _, f := range p.Faults {
-			if _, isCrash := f.Fault.(crashFault); isCrash {
+			if _, isCrash := f.Fault.(sim.CrashFault); isCrash {
 				t.Fatalf("seed %d generated a crash with Crash weight 0", seed)
 			}
 		}
@@ -210,7 +212,7 @@ func TestGeneratePlanStaysWithinUntil(t *testing.T) {
 // A partition with an empty side is not a partition. Both groups must have at
 // least one node, every draw.
 func TestSplitNodesBothSidesNonEmpty(t *testing.T) {
-	r := NewStream(1, StreamFault)
+	r := sim.NewStream(1, sim.StreamFault)
 	for range 1000 {
 		a, b, ok := splitNodes(r, testNodes)
 		if !ok {
@@ -229,14 +231,14 @@ func TestSplitNodesBothSidesNonEmpty(t *testing.T) {
 }
 
 func TestSplitNodesNeedsTwoNodes(t *testing.T) {
-	r := NewStream(1, StreamFault)
+	r := sim.NewStream(1, sim.StreamFault)
 	if _, _, ok := splitNodes(r, ids(0)); ok {
 		t.Fatal("splitNodes succeeded on a single node")
 	}
 }
 
 func TestPickPairIsDistinct(t *testing.T) {
-	r := NewStream(1, StreamFault)
+	r := sim.NewStream(1, sim.StreamFault)
 	for range 1000 {
 		from, to, ok := pickPair(r, testNodes)
 		if !ok {
@@ -249,7 +251,7 @@ func TestPickPairIsDistinct(t *testing.T) {
 }
 
 func TestPickNodeRespectsExclusion(t *testing.T) {
-	r := NewStream(1, StreamFault)
+	r := sim.NewStream(1, sim.StreamFault)
 	exclude := map[sys.Addr]bool{n(0): true, n(2): true, n(4): true}
 
 	for range 500 {
@@ -264,7 +266,7 @@ func TestPickNodeRespectsExclusion(t *testing.T) {
 }
 
 func TestPickNodeReportsWhenEmpty(t *testing.T) {
-	r := NewStream(1, StreamFault)
+	r := sim.NewStream(1, sim.StreamFault)
 	all := map[sys.Addr]bool{}
 	for _, id := range testNodes {
 		all[id] = true
@@ -275,7 +277,7 @@ func TestPickNodeReportsWhenEmpty(t *testing.T) {
 }
 
 func TestShuffledIsAPermutation(t *testing.T) {
-	r := NewStream(1, StreamFault)
+	r := sim.NewStream(1, sim.StreamFault)
 	for range 200 {
 		out := shuffled(r, testNodes)
 		sorted := slices.Clone(out)
@@ -306,11 +308,12 @@ func TestPlanReplayIsStable(t *testing.T) {
 	p := plan(testPlanConfig(), testNodes, 31)
 
 	run := func() uint64 {
-		s := New(testConfig(31), testNodes,
+		s := sim.New(testConfig(31), testNodes,
 			func(id sys.Addr) sys.Program {
 				return &pingOnTimer{peer: next(id)}
 			})
-		s.StartWith(p)
+		p.Apply(s)
+		s.Start()
 		if err := s.RunUntil(10_000); err != nil {
 			t.Fatal(err)
 		}

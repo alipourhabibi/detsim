@@ -1,33 +1,55 @@
-package sim
+package hunt
 
 import (
 	"errors"
-	"github.com/alipourhabibi/detsim/sys"
 	"sync"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
+	"github.com/alipourhabibi/detsim/trace"
 )
 
 var fakeErr = errors.New("fake failure")
 
-func trivialBuild(seed uint64) (*Sim, uint64) {
-	return New(testConfig(seed), ids(0, 1), noop), seed
+func trivialBuild(seed uint64, _ bool) (*sim.Sim, uint64) {
+	return sim.New(testConfig(seed), ids(0, 1), noop), seed
+}
+
+// recorded is a run's seed and, when it was recorded, its records.
+type recorded struct {
+	seed uint64
+	rec  *trace.Recorder
+}
+
+func (r recorded) len() int {
+	if r.rec == nil {
+		return 0
+	}
+	return len(r.rec.Records())
 }
 
 // A build whose nodes produce events, so the plan has something to hit.
-func realBuild(seed uint64) (*Sim, uint64) {
-	s := New(testConfig(seed), ids(0, 1),
+func realBuild(seed uint64, record bool) (*sim.Sim, recorded) {
+	cfg := testConfig(seed)
+	r := recorded{seed: seed}
+	if record {
+		r.rec = trace.NewRecorder(trace.KeepAll)
+		cfg.Observers = []sim.Observer{r.rec}
+	}
+	s := sim.New(cfg, ids(0, 1),
 		func(id sys.Addr) sys.Program { return &pingOnTimer{peer: other(id)} })
-	return s, seed
+	return s, r
 }
 
-func emptyPlan(uint64, Rand) *Plan {
+func emptyPlan(uint64, sim.Rand) *Plan {
 	return &Plan{}
 }
 
 func TestSweepReportsLowestFailingSeed(t *testing.T) {
 	failing := map[uint64]bool{7: true, 12: true, 40: true}
 
-	check := func(_ *Sim, seed uint64) error {
+	check := func(_ *sim.Sim, seed uint64) error {
 		if failing[seed] {
 			return fakeErr
 		}
@@ -46,7 +68,7 @@ func TestSweepReportsLowestFailingSeed(t *testing.T) {
 func TestSweepReturnsEveryFailingSeed(t *testing.T) {
 	failing := map[uint64]bool{7: true, 12: true, 40: true}
 
-	check := func(_ *Sim, seed uint64) error {
+	check := func(_ *sim.Sim, seed uint64) error {
 		if failing[seed] {
 			return fakeErr
 		}
@@ -68,7 +90,7 @@ func TestSweepReturnsEveryFailingSeed(t *testing.T) {
 }
 
 func TestSweepReturnsNilWhenNothingFails(t *testing.T) {
-	check := func(*Sim, uint64) error { return nil }
+	check := func(*sim.Sim, uint64) error { return nil }
 
 	f, all := Sweep(1, 100, emptyPlan, trivialBuild, check)
 	if f != nil {
@@ -80,15 +102,15 @@ func TestSweepReturnsNilWhenNothingFails(t *testing.T) {
 }
 
 func TestSweepFailureIsReproducible(t *testing.T) {
-	gen := func(seed uint64, r Rand) *Plan {
+	gen := func(seed uint64, r sim.Rand) *Plan {
 		return GeneratePlan(testPlanConfig(), ids(0, 1), seed, r)
 	}
 
-	check := func(s *Sim, seed uint64) error {
+	check := func(s *sim.Sim, r recorded) error {
 		if err := s.RunUntil(1000); err != nil {
 			return err
 		}
-		if seed == 3 {
+		if r.seed == 3 {
 			return fakeErr
 		}
 		return nil
@@ -104,11 +126,11 @@ func TestSweepFailureIsReproducible(t *testing.T) {
 	if f.Plan == nil {
 		t.Fatal("failure carries no plan; it cannot be replayed")
 	}
-	if f.Sim == nil || f.Sim.Trace().Len() == 0 {
+	if f.Sim == nil || f.Ctx.len() == 0 {
 		t.Fatal("failure carries no trace; the run cannot be inspected")
 	}
-	if f.Ctx != 3 {
-		t.Fatalf("failure carries context %d, want the failing seed", f.Ctx)
+	if f.Ctx.seed != 3 {
+		t.Fatalf("failure carries context %d, want the failing seed", f.Ctx.seed)
 	}
 	if !errors.Is(f.Err, fakeErr) {
 		t.Fatalf("failure carries %v, want the check's error", f.Err)
@@ -120,12 +142,12 @@ func TestSweepFailureIsReproducible(t *testing.T) {
 func TestSweepReportsGeneratedPlan(t *testing.T) {
 	var generated *Plan
 
-	gen := func(seed uint64, r Rand) *Plan {
+	gen := func(seed uint64, r sim.Rand) *Plan {
 		generated = GeneratePlan(testPlanConfig(), ids(0, 1), seed, r)
 		return generated
 	}
 
-	f, _ := Sweep(1, 2, gen, trivialBuild, func(*Sim, uint64) error { return fakeErr })
+	f, _ := Sweep(1, 2, gen, trivialBuild, func(*sim.Sim, uint64) error { return fakeErr })
 
 	if f == nil || f.Plan != generated {
 		t.Fatal("failure carries a different plan than gen produced")
@@ -137,19 +159,19 @@ func TestSweepKeepsTraceOnlyForTheFailure(t *testing.T) {
 	var kept []int
 	var mu sync.Mutex
 
-	check := func(s *Sim, seed uint64) error {
+	check := func(s *sim.Sim, r recorded) error {
 		if err := s.RunUntil(500); err != nil {
 			return err
 		}
 		mu.Lock()
-		kept = append(kept, s.Trace().Len())
+		kept = append(kept, r.len())
 		mu.Unlock()
-		if seed == 3 {
+		if r.seed == 3 {
 			return fakeErr
 		}
 		return nil
 	}
-	gen := func(seed uint64, r Rand) *Plan {
+	gen := func(seed uint64, r sim.Rand) *Plan {
 		return GeneratePlan(testPlanConfig(), ids(0, 1), seed, r)
 	}
 
@@ -160,7 +182,7 @@ func TestSweepKeepsTraceOnlyForTheFailure(t *testing.T) {
 			t.Fatalf("a sweep run kept %d trace entries, want 0", n)
 		}
 	}
-	if f == nil || f.Sim.Trace().Len() == 0 {
+	if f == nil || f.Ctx.len() == 0 {
 		t.Fatal("the reported failure has no trace")
 	}
 }
@@ -174,7 +196,7 @@ func TestSweepIsDeterministic(t *testing.T) {
 		var mu sync.Mutex
 		out := map[uint64]string{}
 
-		gen := func(seed uint64, r Rand) *Plan {
+		gen := func(seed uint64, r sim.Rand) *Plan {
 			p := GeneratePlan(testPlanConfig(), ids(0, 1, 2), seed, r)
 
 			mu.Lock()
@@ -184,7 +206,7 @@ func TestSweepIsDeterministic(t *testing.T) {
 			return p
 		}
 
-		Sweep(1, 20, gen, trivialBuild, func(*Sim, uint64) error { return nil })
+		Sweep(1, 20, gen, trivialBuild, func(*sim.Sim, uint64) error { return nil })
 		return out
 	}
 
@@ -201,7 +223,7 @@ func TestSweepIsDeterministic(t *testing.T) {
 
 // workers finish in any order; the list must not
 func TestSweepListIsSorted(t *testing.T) {
-	check := func(_ *Sim, seed uint64) error {
+	check := func(_ *sim.Sim, seed uint64) error {
 		if seed%3 == 0 {
 			return fakeErr
 		}
@@ -220,7 +242,7 @@ func TestSweepListIsSorted(t *testing.T) {
 func TestSweepFlagsFailureThatDoesNotReproduce(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[uint64]int{}
-	check := func(_ *Sim, seed uint64) error {
+	check := func(_ *sim.Sim, seed uint64) error {
 		mu.Lock()
 		defer mu.Unlock()
 		calls[seed]++

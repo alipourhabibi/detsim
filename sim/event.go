@@ -33,6 +33,8 @@ type Event struct {
 	Kind   EventKind
 	Target sys.Addr
 	Source sys.Addr // sender; empty for timers
+	DstID  string   // the target's identity when this was pushed, for records
+	SrcID  string   // EvDeliver only: the sender's identity when it sent
 	Parent uint64   // Seq of the event that caused this one; 0 if root
 
 	Epoch uint64 // destination's epoch at schedule time; stale => discard
@@ -47,6 +49,21 @@ type Event struct {
 
 	Data  []byte // EvDeliver only: the message body, a copy made at send
 	Fault Fault  // EvFault only
+}
+
+// name is the event kind as records show it.
+func (k EventKind) name() string {
+	switch k {
+	case EvDeliver:
+		return "deliver"
+	case EvTimer:
+		return "timer"
+	case EvRestart:
+		return "restart"
+	case EvFault:
+		return "input"
+	}
+	return k.String()
 }
 
 func (k EventKind) String() string {

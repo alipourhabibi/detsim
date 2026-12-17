@@ -3,10 +3,11 @@ package sim
 import (
 	"bytes"
 	"container/heap"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/alipourhabibi/detsim/sys"
@@ -22,8 +23,15 @@ type Config struct {
 	Seed      uint64
 	MaxEvents uint64 // hard cap; guards runaway zero-delay loops
 
-	TraceLevel Level
-	TraceKeep  int // 0 none, KeepAll everything, N last N
+	// Observers get every record, in order. The run hash is computed
+	// whatever they are, so attaching one never changes a run.
+	Observers []Observer
+
+	// HashState folds every StateDigester into the hash after each step.
+	HashState bool
+
+	// StateRecs emits a state record when a StateReporter's string changes.
+	StateRecs bool
 
 	NetworkConfig NetworkConfig
 	NewStore      func(id sys.Addr) Store
@@ -34,19 +42,8 @@ type Config struct {
 }
 
 func (c Config) String() string {
-	return fmt.Sprintf("sim maxevents=%d trace=%v keep=%d skew=%d %s",
-		c.MaxEvents, c.TraceLevel, c.TraceKeep, c.MaxClockSkew, c.NetworkConfig)
-}
-
-func (s *Sim) requireDigester(id sys.Addr) {
-	if s.cfg.TraceLevel < TraceHashEventsAndState {
-		return
-	}
-	h := s.node(id).handler
-	if _, ok := h.(StateDigester); !ok {
-		panic(fmt.Sprintf("sim: node %s program %T does not implement "+
-			"StateDigester, required at TraceLevel %v", id, h, s.cfg.TraceLevel))
-	}
+	return fmt.Sprintf("sim maxevents=%d hashstate=%t staterecs=%t skew=%d %s",
+		c.MaxEvents, c.HashState, c.StateRecs, c.MaxClockSkew, c.NetworkConfig)
 }
 
 type Sim struct {
@@ -54,6 +51,7 @@ type Sim struct {
 	cfg     Config
 	seq     uint64
 	current uint64 // Seq of the event being executed, for Parent linking
+	parent  uint64 // Parent of the event being executed, for records
 	events  uint64
 	started bool
 	bootErr error // error from Start, every run method returns it
@@ -61,7 +59,6 @@ type Sim struct {
 	queue   eventQueue
 	streams *streams
 
-	trace   *Trace
 	network *Network
 	effects Effects
 
@@ -71,9 +68,10 @@ type Sim struct {
 
 	invariants []Invariant
 
-	history *History
-
-	seenStates map[uint64]bool // hash of every global state this run passed through
+	observers []Observer
+	hash      runHash
+	records   uint64            // records emitted, for Record.N
+	lastState map[string]string // last state record per identity, for StateRecs
 
 	buggifyOn    map[string]bool // points on for this run, set by Plan.Apply
 	buggifySeen  map[string]int  // times the code reached this point
@@ -104,10 +102,6 @@ func New(cfg Config, nodes []sys.Addr, factory NodeFactory, opts ...Option) *Sim
 
 	if cfg.MaxClockSkew < 0 {
 		panic(fmt.Sprintf("sim: MaxClockSkew must be >= 0, got %d", cfg.MaxClockSkew))
-	}
-
-	if cfg.TraceKeep < KeepAll {
-		panic(fmt.Sprintf("sim: TraceKeep must be >= %d (KeepAll), got %d", KeepAll, cfg.TraceKeep))
 	}
 
 	order := slices.Clone(nodes)
@@ -144,14 +138,14 @@ func New(cfg Config, nodes []sys.Addr, factory NodeFactory, opts ...Option) *Sim
 	s := &Sim{
 		cfg:     cfg,
 		streams: newStreams(cfg.Seed),
-		trace:   NewTrace(cfg.TraceLevel, cfg.TraceKeep),
 		network: newNetwork(cfg.NetworkConfig, order, index),
 		nodes:   nodeMap,
 		order:   order,
 		index:   index,
-		history: newHistory(),
 
-		seenStates: map[uint64]bool{},
+		observers: slices.Clone(cfg.Observers),
+		hash:      newRunHash(),
+		lastState: map[string]string{},
 
 		buggifyOn:    map[string]bool{},
 		buggifySeen:  map[string]int{},
@@ -160,7 +154,7 @@ func New(cfg Config, nodes []sys.Addr, factory NodeFactory, opts ...Option) *Sim
 
 	for _, id := range order {
 		n := nodeMap[id]
-		n.rand = &procStream{r: s.streams.proc(n.identity())}
+		n.rand = &procStream{r: s.streams.proc(n.ident)}
 	}
 
 	if cfg.MaxClockSkew > 0 {
@@ -205,7 +199,6 @@ func (s *Sim) Start() {
 		if s.bootErr = s.guard(ErrHandlerPanic, boot, n.build); s.bootErr != nil {
 			return
 		}
-		s.requireDigester(id)
 	}
 	for _, id := range s.order {
 		n := s.node(id)
@@ -225,18 +218,10 @@ func (s *Sim) Start() {
 		}
 	}
 
-	// the first OnRestart calls can already break something, check it here
+	// the first OnStart calls can already break something, check it here
 	// and not blame it on the first event
-	s.foldState()
-	s.reportStates()
+	s.endStep()
 	s.bootErr = s.runInvariants()
-}
-
-// StartWith applies the plan, then starts. Buggify must be on before the first
-// OnStart, so this is the order to use.
-func (s *Sim) StartWith(p *Plan) {
-	p.Apply(s)
-	s.Start()
 }
 
 func (s *Sim) ScheduleFault(at Time, f Fault) uint64 {
@@ -250,6 +235,7 @@ func (s *Sim) InjectFault(f Fault) uint64 {
 func (s *Sim) pushDeliver(from, to sys.Addr, at Time, data []byte) uint64 {
 	return s.push(Event{
 		At: at, Kind: EvDeliver, Source: from, Target: to,
+		SrcID: s.node(from).ident, DstID: s.node(to).ident,
 		Epoch: s.node(to).epoch,
 		Conn:  s.network.link(from, to).epoch,
 		Data:  data,
@@ -258,14 +244,14 @@ func (s *Sim) pushDeliver(from, to sys.Addr, at Time, data []byte) uint64 {
 
 func (s *Sim) pushTimer(node sys.Addr, name string, at Time, token uint64) uint64 {
 	return s.push(Event{
-		At: at, Kind: EvTimer, Target: node,
+		At: at, Kind: EvTimer, Target: node, DstID: s.node(node).ident,
 		Epoch: s.node(node).epoch, Token: token, Name: name,
 	})
 }
 
 func (s *Sim) pushRestart(node sys.Addr, at Time) uint64 {
 	return s.push(Event{
-		At: at, Kind: EvRestart, Target: node,
+		At: at, Kind: EvRestart, Target: node, DstID: s.node(node).ident,
 		Epoch: s.node(node).epoch,
 	})
 }
@@ -323,7 +309,8 @@ func (s *Sim) RunHealed(budget Duration) error {
 	kept := s.queue[:0]
 	for _, e := range s.queue {
 		if e.Kind == EvFault {
-			s.trace.Dropped(e, "cancelled by RunHealed")
+			s.emit(Record{Kind: RecDropped, Name: "input", Detail: "cancelled by RunHealed",
+				Event: e.Seq, Parent: e.Parent})
 			continue
 		}
 		kept = append(kept, e)
@@ -334,7 +321,7 @@ func (s *Sim) RunHealed(budget Duration) error {
 
 	// Scheduled, not applied: repairs belong in the trace and the hash like any
 	// other fault.
-	s.ScheduleFault(s.now, quiesceFault{}) // no rules, no loss, no dup, FIFO
+	s.ScheduleFault(s.now, QuiesceFault{}) // no rules, no loss, no dup, FIFO
 
 	for _, id := range s.order {
 		switch s.node(id).status {
@@ -353,23 +340,15 @@ func (s *Sim) Now() Time {
 }
 
 func (s *Sim) Hash() uint64 {
-	return s.trace.Sum()
+	return s.hash.sum
 }
 
 func (s *Sim) EventCount() uint64 {
 	return s.events
 }
 
-func (s *Sim) Trace() *Trace {
-	return s.trace
-}
-
 func (s *Sim) Nodes() []sys.Addr {
 	return slices.Clone(s.order) // s.order is shared with the network
-}
-
-func (s *Sim) History() *History {
-	return s.history
 }
 
 func (s *Sim) Up(id sys.Addr) bool {
@@ -477,24 +456,28 @@ func (s *Sim) run() (bool, error) {
 	}
 	s.events++
 	s.now = evt.At
-	s.current = evt.Seq
+	s.current, s.parent = evt.Seq, evt.Parent
 	defer func() {
-		s.current = 0
+		s.current, s.parent = 0, 0
 	}()
 
-	// Harness level, never reaches handler
+	if err := s.dispatch(evt); err != nil {
+		return true, err
+	}
+	s.endStep()
+	if err := s.runInvariants(); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// dispatch handles one popped event: applies an input, drops or defers it, or
+// runs one turn.
+func (s *Sim) dispatch(evt Event) error {
+	// Harness level, never reaches a program
 	if evt.Kind == EvFault {
-		s.trace.Record(evt)
-		apply := func() { evt.Fault.Apply(s) }
-		if err := s.guard(ErrFaultPanic, evt, apply); err != nil {
-			return true, err
-		}
-		s.foldState()
-		s.reportStates() // a crash is exactly when beliefs change
-		if err := s.runInvariants(); err != nil {
-			return true, err
-		}
-		return true, nil
+		s.emit(Record{Kind: RecInput, Name: evt.Fault.String()})
+		return s.guard(ErrFaultPanic, evt, func() { evt.Fault.Apply(s) })
 	}
 
 	n := s.node(evt.Target)
@@ -503,43 +486,39 @@ func (s *Sim) run() (bool, error) {
 	switch {
 	case evt.Epoch != n.epoch:
 		// Scheduled for a node generation that no longer exists.
-		s.trace.Dropped(evt, "stale epoch")
-		return true, nil
+		s.dropped(evt, "stale epoch")
+		return nil
 
 	case evt.Kind == EvDeliver && evt.Conn != s.network.link(evt.Source, evt.Target).epoch:
 		// The connection was reset while this was on the wire.
-		s.trace.Dropped(evt, "connection reset")
-		return true, nil
+		s.dropped(evt, "connection reset")
+		return nil
 
 	case evt.Kind == EvTimer && evt.Token != n.timers[evt.Name]:
-		s.trace.Dropped(evt, "timer superseded")
-		return true, nil
+		s.dropped(evt, "timer superseded")
+		return nil
 
 	case evt.Kind == EvDeliver && !s.network.reachable(evt.Source, evt.Target, s.now):
 		// Partition formed while this was on the wire.
-		s.trace.Dropped(evt, "partitioned in flight")
-		return true, nil
+		s.dropped(evt, "partitioned in flight")
+		return nil
 
 	case n.status == Crashed && evt.Kind != EvRestart:
-		s.trace.Dropped(evt, "node down")
-		return true, nil
+		s.dropped(evt, "node down")
+		return nil
 
 	case n.status == Paused:
 		n.deferred = append(n.deferred, evt)
-		s.trace.Deferred(evt)
-		return true, nil
+		s.emit(Record{Kind: RecDeferred, Proc: evt.DstID, Name: evt.Kind.name()})
+		return nil
 	}
 
-	// reboot before Record, so a restart that can't happen is only traced
-	// as dropped and not also as run
+	// reboot before the handled record, so a restart that can't happen is
+	// only recorded as dropped and not also as run
 	if evt.Kind == EvRestart && !n.reboot() {
-		s.trace.Dropped(evt, "restart of a node that is not crashed")
-		return true, nil
+		s.dropped(evt, "restart of a node that is not crashed")
+		return nil
 	}
-
-	s.trace.Record(evt)
-
-	// dispatching...
 
 	s.effects.reset()
 
@@ -550,14 +529,21 @@ func (s *Sim) run() (bool, error) {
 		gen:  s.events,
 	}
 
-	if evt.Kind == EvRestart {
-		n.rand.r = s.streams.proc(n.identity()) // reboot raised the incarnation
+	var callback string
+	switch evt.Kind {
+	case EvRestart:
+		n.rand.r = s.streams.proc(n.ident) // reboot raised the incarnation
+		s.emit(Record{Kind: RecRestarted, Proc: n.ident, Name: string(n.id)})
 		if err := s.guard(ErrHandlerPanic, evt, n.build); err != nil {
-			return true, err
+			return err
 		}
-		s.requireDigester(evt.Target)
-		s.trace.Note(EnRestart, s.now, evt.Target, "", evt.Seq)
+		callback = "start"
+	case EvDeliver:
+		callback = "message"
+	case EvTimer:
+		callback = "timer:" + evt.Name
 	}
+	s.emit(Record{Kind: RecHandled, Proc: n.ident, Peer: evt.SrcID, Name: callback, Data: evt.Data})
 
 	if err := s.guard(ErrHandlerPanic, evt, func() {
 		defer func() { ctx.done = true }()
@@ -565,8 +551,8 @@ func (s *Sim) run() (bool, error) {
 		case EvRestart:
 			n.handler.OnStart(ctx)
 		case EvDeliver:
-			// a copy: the event's Data is in the trace, and the handler may
-			// keep or change what it is given
+			// a copy: the event's Data is in the records, and the program
+			// may keep or change what it is given
 			n.handler.OnMessage(ctx, evt.Source, bytes.Clone(evt.Data))
 		case EvTimer:
 			n.handler.OnTimer(ctx, evt.Name)
@@ -574,19 +560,45 @@ func (s *Sim) run() (bool, error) {
 			panic(fmt.Sprintf("sim: unroutable event kind: %v", evt.Kind))
 		}
 	}); err != nil {
-		return true, err
+		return err
 	}
 
 	s.drain(evt.Target)
 	if ctx.crash {
 		s.crashNode(evt.Target, false, ctx.crashDowntime, "in callback")
 	}
+	return nil
+}
+
+// dropped records an event that was popped but never ran, or a message that
+// was never scheduled at all. A drop that leaves no record is the single thing
+// that makes a failing run unreadable.
+func (s *Sim) dropped(e Event, reason string) {
+	s.emit(Record{Kind: RecDropped, Proc: e.DstID, Peer: e.SrcID, Name: e.Kind.name(), Detail: reason})
+}
+
+// emit stamps a record and hands it to the hash and the observers.
+func (s *Sim) emit(r Record) {
+	r.N = s.records
+	s.records++
+	r.At = s.now
+	if r.Event == 0 {
+		r.Event, r.Parent = s.current, s.parent
+	}
+	if r.Kind.Hashed() {
+		s.hash.record(&r)
+	}
+	for _, o := range s.observers {
+		o.Observe(r)
+	}
+}
+
+// endStep closes a step: the step end record, then the state digests and the
+// state records. 3.3 step 6.
+func (s *Sim) endStep() {
+	s.emit(Record{Kind: RecStepEnd})
 	s.foldState()
 	s.reportStates()
-	if err := s.runInvariants(); err != nil {
-		return true, err
-	}
-	return true, nil
 }
 
 // guard runs one handler call. A panic in protocol code becomes a run error,
@@ -624,25 +636,26 @@ func (s *Sim) apply(node sys.Addr, ef *Effect) {
 	switch ef.Kind {
 	case EfPut:
 		n.storage.Put(ef.Key, ef.Value)
-		s.trace.Note(EnWrite, s.now, node, ef.Key, s.current)
+		s.emit(Record{Kind: RecWrite, Proc: n.ident, Name: dataMount + "/" + ef.Key})
 	case EfSync:
 		n.storage.Sync()
-		s.trace.Note(EnSync, s.now, node, "", s.current)
+		s.emit(Record{Kind: RecSync, Proc: n.ident, Name: dataMount})
 	case EfCancelTimer:
 		n.bumpTimer(ef.Name) // bumping the token invalidates the pending fire
-		s.trace.Note(EnTimerCancelled, s.now, node, ef.Name, s.current)
+		s.emit(Record{Kind: RecTimerCancelled, Proc: n.ident, Name: ef.Name})
 	case EfSetTimer:
 		// Bump first, so an earlier fire for this name goes stale. That makes
 		// SetTimer reset rather than stack, which is what Raft wants from
 		// every AppendEntries.
 		token := n.bumpTimer(ef.Name)
-		s.pushTimer(node, ef.Name, s.now.Add(ef.After), token)
-		s.trace.Note(EnTimerSet, s.now, node, ef.Name, s.current)
+		at := s.now.Add(ef.After)
+		s.pushTimer(node, ef.Name, at, token)
+		s.emit(Record{Kind: RecTimerSet, Proc: n.ident, Name: ef.Name, Detail: "at=" + strconv.FormatInt(int64(at), 10)})
 	case EfSend:
 		s.send(node, ef.To, ef.Data)
 	case EfDelete:
 		n.storage.Delete(ef.Key)
-		s.trace.Note(EnDelete, s.now, node, ef.Key, s.current)
+		s.emit(Record{Kind: RecDelete, Proc: n.ident, Name: dataMount + "/" + ef.Key})
 	default:
 		panic(fmt.Sprintf("sim: unknown effect kind %v", ef.Kind))
 	}
@@ -655,28 +668,29 @@ func (s *Sim) send(from, to sys.Addr, data []byte) {
 		panic("sim: can not send to itself")
 	}
 
-	s.trace.Sent(s.now, s.current, from, to, data)
+	src, dst := s.node(from).ident, s.node(to).ident
+	s.emit(Record{Kind: RecSent, Proc: src, Peer: dst, Data: data})
 
 	l := s.network.link(from, to)
 
 	loss := s.streams.loss.Int64N(1_000_000) < int64(l.lossPPM)
 	dup := s.streams.dup.Int64N(1_000_000) < int64(l.dupPPM)
 
-	base := Event{At: s.now, Kind: EvDeliver, Source: from, Target: to, Data: data}
+	base := Event{At: s.now, Kind: EvDeliver, Source: from, Target: to, SrcID: src, DstID: dst}
 
 	if !s.network.reachable(from, to, s.now) {
-		s.trace.Dropped(base, "unreachable at send")
+		s.dropped(base, "unreachable at send")
 		return
 	}
 
 	if loss {
-		s.trace.Dropped(base, "loss")
+		s.dropped(base, "loss")
 		return
 	}
 	s.scheduleDeliver(from, to, data)
 	if dup {
 		s.scheduleDeliver(from, to, data)
-		s.trace.Note(EnNote, s.now, to, "duplicated", s.current)
+		s.emit(Record{Kind: RecDuplicated, Proc: src, Peer: dst})
 	}
 
 }
@@ -702,57 +716,57 @@ func (s *Sim) View(id sys.Addr) sys.View {
 	return view{sim: s, self: id}
 }
 
-// foldState mixes node state into the hash, catching two runs with an
-// identical event sequence but divergent state. Expensive: off by default.
+// foldState mixes process state into the hash, catching two runs with an
+// identical record stream but divergent state. Expensive: off by default.
 func (s *Sim) foldState() {
-	if s.cfg.TraceLevel < TraceHashEventsAndState {
+	if !s.cfg.HashState {
 		return
 	}
-	for _, id := range s.order { // sorted, not map order
-		h := s.node(id).handler
-		if h == nil {
-			// Crashed. There is no volatile state to fold, and that absence is
-			// itself part of the run: fold a marker so a crashed node and a
+	b := s.hash.buf[:0]
+	for _, id := range s.order { // boot order, not map order
+		n := s.node(id)
+		if n.handler == nil {
+			// Down. There is no volatile state to fold, and that absence is
+			// itself part of the run: fold a marker so a down machine and a
 			// live one with empty state hash differently.
-			s.trace.FoldDown(id)
+			b = append(b, 0xFD)
+			b = appendString(b, string(id))
 			continue
 		}
-		s.trace.FoldState(s.node(id).identity(), s.View(id), h.(StateDigester))
+		d, ok := n.handler.(sys.StateDigester)
+		if !ok {
+			continue
+		}
+		b = append(b, 0xFE)
+		b = appendString(b, n.ident)
+		mark := len(b)
+		b = binary.LittleEndian.AppendUint64(b, 0) // length, filled in below
+		b = d.AppendDigest(s.View(id), b)
+		binary.LittleEndian.PutUint64(b[mark:], uint64(len(b)-mark-8))
 	}
+	s.hash.write(b)
+	s.hash.buf = b
 }
 
-// reportStates records belief changes. Runs at every trace level above off
+// reportStates emits a state record for every live process whose state
+// string changed since the last one.
 func (s *Sim) reportStates() {
-	if s.cfg.TraceLevel == TraceOff {
+	if !s.cfg.StateRecs {
 		return
 	}
-	global := fnv.New64a() // hash, not a string: this runs after every event
 	for _, id := range s.order {
-		h := s.node(id).handler
-		if h == nil {
-			s.trace.ReportState(s.now, s.current, id, "down")
-			global.Write([]byte("down\x00"))
+		n := s.node(id)
+		r, ok := n.handler.(sys.StateReporter)
+		if !ok {
+			continue // also nil: a down machine has no state
+		}
+		st := r.StateString(s.View(id))
+		if last, seen := s.lastState[n.ident]; seen && last == st {
 			continue
 		}
-		if r, ok := h.(StateReporter); ok {
-			st := r.StateString(s.View(id))
-			s.trace.ReportState(s.now, s.current, id, st)
-			global.Write([]byte(st + "\x00"))
-		}
+		s.lastState[n.ident] = st
+		s.emit(Record{Kind: RecState, Proc: n.ident, Detail: st})
 	}
-	s.seenStates[global.Sum64()] = true
-}
-
-// GlobalStates returns a hash of every distinct global state this run passed
-// through. Merge them over a sweep to see if seeds explore new ground or the
-// same few states again and again.
-func (s *Sim) GlobalStates() []uint64 {
-	out := make([]uint64, 0, len(s.seenStates))
-	for st := range s.seenStates {
-		out = append(out, st)
-	}
-	slices.Sort(out)
-	return out
 }
 
 // States returns what every node currently believes, for assertions and for
@@ -765,7 +779,7 @@ func (s *Sim) States() map[sys.Addr]string {
 			out[id] = "down"
 			continue
 		}
-		if r, ok := h.(StateReporter); ok {
+		if r, ok := h.(sys.StateReporter); ok {
 			out[id] = r.StateString(s.View(id))
 		}
 	}

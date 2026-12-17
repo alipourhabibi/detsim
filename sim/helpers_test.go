@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"github.com/alipourhabibi/detsim/sys"
-	"slices"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 // msg is a test message: n as 8 bytes little-endian.
@@ -21,10 +21,9 @@ func msgN(b []byte) int64 {
 
 func testConfig(seed uint64) Config {
 	return Config{
-		Seed:       seed,
-		MaxEvents:  100_000,
-		TraceLevel: TraceHashEvents,
-		TraceKeep:  KeepAll,
+		Seed:      seed,
+		MaxEvents: 100_000,
+		Observers: []Observer{&recorder{}},
 	}
 }
 
@@ -55,8 +54,8 @@ func hashOf(h Hashable) string {
 }
 
 func droppedFor(s *Sim, reason string) int {
-	return len(s.Trace().Filter(func(e Entry) bool {
-		return e.Kind == EnDropped && e.Reason == reason
+	return len(recs(s).filter(func(r Record) bool {
+		return r.Kind == RecDropped && r.Detail == reason
 	}))
 }
 
@@ -135,7 +134,32 @@ func other(id sys.Addr) sys.Addr {
 	return n(0)
 }
 
-// next is the machine after id in testNodes, wrapping around.
-func next(id sys.Addr) sys.Addr {
-	return testNodes[(slices.Index(testNodes, id)+1)%len(testNodes)]
+// recorder keeps every record. sim can't import trace in its own tests.
+type recorder struct{ all []Record }
+
+func (r *recorder) Observe(x Record) { r.all = append(r.all, x) }
+
+func (r *recorder) filter(pred func(Record) bool) []Record {
+	var out []Record
+	for _, x := range r.all {
+		if pred(x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// recs is the recorder testConfig attached to s.
+func recs(s *Sim) *recorder {
+	for _, o := range s.observers {
+		if r, ok := o.(*recorder); ok {
+			return r
+		}
+	}
+	panic("sim test: no recorder; build the Config with testConfig")
+}
+
+// isDelivery is the handled record of a message.
+func isDelivery(r Record) bool {
+	return r.Kind == RecHandled && r.Name == "message"
 }

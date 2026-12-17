@@ -2,9 +2,10 @@ package sim
 
 import (
 	"errors"
-	"github.com/alipourhabibi/detsim/sys"
 	"strings"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 func TestRunUntilAdvancesClockWithEmptyQueue(t *testing.T) {
@@ -54,7 +55,7 @@ func TestMaxEventsStopsRunawayLoop(t *testing.T) {
 	if !errors.Is(err, ErrMaxEvents) {
 		t.Fatalf("err = %v, want ErrMaxEvents", err)
 	}
-	if s.Trace().Len() == 0 {
+	if len(recs(s).all) == 0 {
 		t.Fatal("trace is empty; it should survive the cap for diagnosis")
 	}
 }

@@ -2,8 +2,9 @@ package sim
 
 import (
 	"errors"
-	"github.com/alipourhabibi/detsim/sys"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 type timerCount struct {
@@ -124,8 +125,8 @@ func TestSupersededTimerIsTraced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := s.Trace().Filter(func(e Entry) bool {
-		return e.Kind == EnDropped && e.Reason == "timer superseded"
+	got := recs(s).filter(func(r Record) bool {
+		return r.Kind == RecDropped && r.Detail == "timer superseded"
 	})
 	if len(got) == 0 {
 		t.Fatal("superseded timer was dropped without a trace entry")

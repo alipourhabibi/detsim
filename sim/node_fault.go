@@ -8,53 +8,53 @@ import (
 )
 
 var (
-	_ Fault = crashFault{}
-	_ Fault = pauseFault{}
-	_ Fault = restartFault{}
-	_ Fault = resumeFault{}
+	_ Fault = CrashFault{}
+	_ Fault = PauseFault{}
+	_ Fault = RestartFault{}
+	_ Fault = ResumeFault{}
 )
 
-type crashFault struct {
+type CrashFault struct {
 	Node     sys.Addr
 	WipeDisk bool
 	Downtime Duration
 }
-type pauseFault struct {
+type PauseFault struct {
 	Node     sys.Addr
 	Duration Duration
 }
 
-type restartFault struct {
+type RestartFault struct {
 	Node sys.Addr
 }
 
-type resumeFault struct {
+type ResumeFault struct {
 	Node  sys.Addr
 	Token uint64
 }
 
 func NewCrashFault(nodeId sys.Addr, wipeDisk bool, downtime Duration) Fault {
-	return crashFault{
+	return CrashFault{
 		Node:     nodeId,
 		WipeDisk: wipeDisk,
 		Downtime: downtime,
 	}
 }
 
-func (f crashFault) HashInto(w io.Writer) {
+func (f CrashFault) HashInto(w io.Writer) {
 	h := hashTag(w, 'C')
 	h.node(f.Node)
 	h.bool(f.WipeDisk)
 	h.dur(f.Downtime)
 }
 
-func (f crashFault) Equal(other any) bool {
-	o, ok := other.(crashFault)
+func (f CrashFault) Equal(other any) bool {
+	o, ok := other.(CrashFault)
 	return ok && f == o
 }
 
 // node_fault.go
-func (f crashFault) Apply(s *Sim) {
+func (f CrashFault) Apply(s *Sim) {
 	s.crashNode(f.Node, f.WipeDisk, f.Downtime, "")
 }
 
@@ -62,16 +62,16 @@ func (f crashFault) Apply(s *Sim) {
 func (s *Sim) crashNode(id sys.Addr, wipe bool, downtime Duration, why string) {
 	res := s.node(id).crash(wipe)
 	if !res.Crashed {
-		s.trace.Note(EnNote, s.now, id, "crash ignored: already down", s.current)
+		s.emit(Record{Kind: RecRefused, Proc: s.node(id).ident, Name: "crash", Detail: "already down"})
 		return
 	}
 
-	s.trace.Note(EnCrash, s.now, id, why, s.current)
-	s.history.abandonClient(id, s.now)
+	n := s.node(id)
+	s.emit(Record{Kind: RecMachineCrash, Proc: n.ident, Name: string(id), Detail: why})
 	if res.Wiped {
-		s.trace.Note(EnDiskWiped, s.now, id, "", s.current)
+		s.emit(Record{Kind: RecWipe, Proc: n.ident, Name: dataMount})
 	} else if res.Lost > 0 {
-		s.trace.Note(EnRollback, s.now, id, fmt.Sprintf("%d unsynced keys lost", res.Lost), s.current)
+		s.emit(Record{Kind: RecRollback, Proc: n.ident, Name: dataMount, Detail: fmt.Sprintf("%d keys lost", res.Lost)})
 	}
 
 	if downtime > 0 {
@@ -79,99 +79,98 @@ func (s *Sim) crashNode(id sys.Addr, wipe bool, downtime Duration, why string) {
 	}
 }
 
-func (c crashFault) String() string {
+func (c CrashFault) String() string {
 	return fmt.Sprintf("node %s crashed; wipe disk: %t; downtime: %d", c.Node, c.WipeDisk, c.Downtime)
 }
 
 func NewPauseFault(nodeId sys.Addr, duration Duration) Fault {
-	return pauseFault{
+	return PauseFault{
 		Node:     nodeId,
 		Duration: duration,
 	}
 }
 
-func (f pauseFault) HashInto(w io.Writer) {
+func (f PauseFault) HashInto(w io.Writer) {
 	h := hashTag(w, 'Z')
 	h.node(f.Node)
 	h.dur(f.Duration)
 }
 
-func (f pauseFault) Equal(other any) bool {
-	o, ok := other.(pauseFault)
+func (f PauseFault) Equal(other any) bool {
+	o, ok := other.(PauseFault)
 	return ok && f == o
 }
 
-func (c pauseFault) Apply(s *Sim) {
+func (c PauseFault) Apply(s *Sim) {
 	if c.Duration <= 0 {
 		panic(fmt.Sprintf("sim: pause duration must be positive, got %d", c.Duration))
 	}
 	tok, ok := s.node(c.Node).pause(s.now.Add(c.Duration))
 	if !ok {
-		s.trace.Note(EnNote, s.now, c.Node, "pause ignored: node not healthy", s.current)
+		s.emit(Record{Kind: RecRefused, Proc: s.node(c.Node).ident, Name: "pause", Detail: "not up"})
 		return
 	}
-	s.trace.Note(EnPause, s.now, c.Node, "", s.current)
-	s.ScheduleFault(s.now.Add(c.Duration), resumeFault{Node: c.Node, Token: tok})
+	s.emit(Record{Kind: RecPaused, Name: string(c.Node)})
+	s.ScheduleFault(s.now.Add(c.Duration), ResumeFault{Node: c.Node, Token: tok})
 }
 
-func (c pauseFault) String() string {
+func (c PauseFault) String() string {
 	return fmt.Sprintf("node %s paused; duration: %d", c.Node, c.Duration)
 }
 
 func NewRestartFault(nodeId sys.Addr) Fault {
-	return restartFault{
+	return RestartFault{
 		Node: nodeId,
 	}
 }
 
-func (f restartFault) HashInto(w io.Writer) {
+func (f RestartFault) HashInto(w io.Writer) {
 	h := hashTag(w, 'R')
 	h.node(f.Node)
 }
 
-func (f restartFault) Equal(other any) bool {
-	o, ok := other.(restartFault)
+func (f RestartFault) Equal(other any) bool {
+	o, ok := other.(RestartFault)
 	return ok && f == o
 }
 
-func (c restartFault) Apply(s *Sim) {
+func (c RestartFault) Apply(s *Sim) {
 	s.pushRestart(c.Node, s.now)
 }
 
-func (c restartFault) String() string {
+func (c RestartFault) String() string {
 	return fmt.Sprintf("node %s restarted", c.Node)
 }
 
 func NewResumeFault(nodeId sys.Addr) Fault {
-	return resumeFault{
+	return ResumeFault{
 		Node: nodeId,
 	}
 }
 
-func (f resumeFault) HashInto(w io.Writer) {
+func (f ResumeFault) HashInto(w io.Writer) {
 	h := hashTag(w, 'M')
 	h.node(f.Node)
 	h.u64(f.Token)
 }
 
-func (f resumeFault) Equal(other any) bool {
-	o, ok := other.(resumeFault)
+func (f ResumeFault) Equal(other any) bool {
+	o, ok := other.(ResumeFault)
 	return ok && f == o
 }
 
-func (c resumeFault) Apply(s *Sim) {
+func (c ResumeFault) Apply(s *Sim) {
 	events, ok := s.node(c.Node).resume(c.Token)
 	if !ok {
-		s.trace.Dropped(Event{At: s.now, Kind: EvFault, Target: c.Node},
-			"resume superseded")
+		s.emit(Record{Kind: RecDropped, Name: "resume", Detail: "resume superseded"})
 		return
 	}
-	s.trace.Note(EnResume, s.now, c.Node, "", s.current)
+	s.emit(Record{Kind: RecResumed, Name: string(c.Node)})
 	for _, e := range events {
 		s.requeue(e)
 	}
 }
 
-func (c resumeFault) String() string {
+func (c ResumeFault) String() string {
 	return fmt.Sprintf("node %s resumed with token %d", c.Node, c.Token)
 }

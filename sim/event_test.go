@@ -1,9 +1,11 @@
 package sim
 
 import (
-	"github.com/alipourhabibi/detsim/sys"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 type timerOrder struct {
@@ -85,15 +87,15 @@ func TestParentLinksToCausingEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bySeq := map[uint64]Event{}
-	var deliveries []Event
-	for _, e := range s.Trace().Entries() {
-		if e.Kind != EnEvent {
+	bySeq := map[uint64]Record{}
+	var deliveries []Record
+	for _, e := range recs(s).all {
+		if e.Kind != RecHandled {
 			continue
 		}
-		bySeq[e.Event.Seq] = e.Event
-		if e.Event.Kind == EvDeliver {
-			deliveries = append(deliveries, e.Event)
+		bySeq[e.Event] = e
+		if isDelivery(e) {
+			deliveries = append(deliveries, e)
 		}
 	}
 
@@ -105,16 +107,16 @@ func TestParentLinksToCausingEvent(t *testing.T) {
 		parent, ok := bySeq[d.Parent]
 		if !ok {
 			t.Fatalf("delivery seq=%d has Parent=%d, which is not in the trace",
-				d.Seq, d.Parent)
+				d.Event, d.Parent)
 		}
-		if parent.Kind != EvTimer {
-			t.Fatalf("delivery seq=%d points at a %v, want the timer that sent it",
-				d.Seq, parent.Kind)
+		if !strings.HasPrefix(parent.Name, "timer:") {
+			t.Fatalf("delivery seq=%d points at a %s, want the timer that sent it",
+				d.Event, parent.Name)
 		}
 		// The timer ran on the node that sent the message.
-		if parent.Target != d.Source {
-			t.Fatalf("delivery seq=%d from node %s points at a timer on node %s",
-				d.Seq, d.Source, parent.Target)
+		if parent.Proc != d.Peer {
+			t.Fatalf("delivery seq=%d from %s points at a timer on %s",
+				d.Event, d.Peer, parent.Proc)
 		}
 	}
 }
