@@ -28,15 +28,15 @@ func (e *InvariantError) Unwrap() error { return e.Err }
 //
 // It runs a lot, so keep it cheap.
 func (s *Sim) AddInvariant(i Invariant) {
-	if s.started {
-		panic("sim: AddInvariant after Start")
-	}
 	s.invariants = append(s.invariants, i)
 }
 
 func (s *Sim) runInvariants() error {
 	for _, inv := range s.invariants {
-		err := inv(s)
+		var err error
+		if perr := s.guard(ErrHarnessPanic, "an invariant", func() { err = inv(s) }); perr != nil {
+			return perr
+		}
 		if err != nil {
 			return &InvariantError{
 				At:     s.now,

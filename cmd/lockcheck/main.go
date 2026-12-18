@@ -33,8 +33,11 @@ import (
 
 	"github.com/alipourhabibi/detsim/faults"
 	lockharness "github.com/alipourhabibi/detsim/harness/lockserver"
+	"github.com/alipourhabibi/detsim/hunt"
 	"github.com/alipourhabibi/detsim/protocol/lockserver"
 	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
+	"github.com/alipourhabibi/detsim/trace"
 )
 
 const (
@@ -47,8 +50,8 @@ const (
 	clients    = 3
 	retryMs    = 100
 	leaseMs    = 300
-	until      = sim.Time(4000)
-	healBudget = sim.Duration(10 * (retryMs + leaseMs))
+	until      = sim.Time(4 * sim.Second)
+	healBudget = 10 * (retryMs + leaseMs) * sim.Millisecond
 )
 
 var (
@@ -79,9 +82,9 @@ func main() {
 			"(and the skip-sync bug) are compiled out")
 	}
 
-	c := &checker{nodes: []int{0}, keep: sim.KeepAll, states: map[uint64]bool{}} // 0 is the server
+	c := &checker{nodes: []sys.Addr{lockharness.Addr(0)}, states: map[uint64]bool{}} // n0 is the server
 	for i := 1; i <= clients; i++ {
-		c.nodes = append(c.nodes, i)
+		c.nodes = append(c.nodes, lockharness.Addr(i))
 	}
 
 	if *rerun {
@@ -96,8 +99,7 @@ func main() {
 
 // checker holds the cluster from the most recent build.
 type checker struct {
-	nodes []int
-	keep  int // trace entries to keep: none while shrinking, all for a report
+	nodes []sys.Addr
 
 	mu     sync.Mutex
 	states map[uint64]bool // global states seen over the sweep
@@ -105,26 +107,27 @@ type checker struct {
 
 // swarm draws the weather for one seed. Some seeds get a calm network, some
 // get a storm. Same seed, same weather.
-func (c *checker) swarm(seed uint64) (sim.NetworkConfig, sim.PlanConfig) {
+func (c *checker) swarm(seed uint64) (sim.LinkConfig, hunt.PlanConfig) {
 	r := sim.NewStream(seed, sim.StreamSwarm)
+	ms := func(n int64) sim.Duration { return sim.Duration(n) * sim.Millisecond }
 	weight := func() int { return int(r.Int64N(2) * (1 + r.Int64N(6))) } // off half the time
 
-	net := sim.NetworkConfig{
-		Delay:   sim.DelaySpec{Kind: sim.DelayUniform, Base: sim.Duration(1 + r.Int64N(4)), Spread: sim.Duration(1 + r.Int64N(20))},
+	net := sim.LinkConfig{
+		Delay:   sim.DelaySpec{Kind: sim.DelayUniform, Base: ms(1 + r.Int64N(4)), Spread: ms(1 + r.Int64N(20))},
 		LossPPM: uint32(r.Int64N(50_000)), // up to 5 percent
 	}
-	plan := sim.PlanConfig{
+	plan := hunt.PlanConfig{
 		Until:       until,
-		MeanGap:     sim.Duration(50 + r.Int64N(400)),
+		MeanGap:     ms(50 + r.Int64N(400)),
 		MaxDown:     int(1 + r.Int64N(2)),
-		MaxDowntime: sim.Duration(1 + r.Int64N(leaseMs)),
-		MaxPause:    sim.Duration(1 + r.Int64N(2*leaseMs)),
+		MaxDowntime: ms(1 + r.Int64N(leaseMs)),
+		MaxPause:    ms(1 + r.Int64N(2*leaseMs)),
 		// No disk wipes. A single server that loses its disk loses the lock
 		// owner, and no single-server lock survives that, so every wipe of
 		// node 0 is a known failure that hides the bug this hunts for.
 		WipeChance: 0,
 		MaxDropPPM: 200_000,
-		Weights: sim.Weights{
+		Weights: hunt.Weights{
 			Crash: weight(), Pause: weight(), Partition: weight(),
 			Isolate: weight(), DropLink: weight(), Heal: int(1 + r.Int64N(3)),
 		},
@@ -136,31 +139,58 @@ func (c *checker) swarm(seed uint64) (sim.NetworkConfig, sim.PlanConfig) {
 }
 
 func (c *checker) simConfig(seed uint64) sim.Config {
-	net, _ := c.swarm(seed)
 	return sim.Config{
-		Seed:          seed,
-		MaxEvents:     200_000,
-		TraceLevel:    sim.TraceHashEvents,
-		TraceKeep:     c.keep,
-		NetworkConfig: net,
+		Seed:      seed,
+		MaxEvents: 200_000,
+		StateRecs: true, // for the coverage count
 	}
 }
 
-func (c *checker) createPlan(s uint64, r sim.Rand) *sim.Plan {
+func (c *checker) createPlan(s uint64, r sim.Rand) *hunt.Plan {
 	_, cfg := c.swarm(s)
-	return sim.GeneratePlan(cfg, c.nodes, s, r)
+	p := hunt.GeneratePlan(cfg, c.nodes, s, r)
+	c.setup(s, p)
+	return p
 }
 
-func (c *checker) build(s uint64, p *sim.Plan) (*sim.Sim, *lockharness.Cluster) {
-	cl := lockharness.Build(c.simConfig(s), clients, retryMs, leaseMs)
-	cl.Sim.StartWith(p)
-	return cl.Sim, cl
+// setup gives a plan its world: the seed's network, the server and the
+// clients. A plan from the corpus has none, so it gets it here too.
+func (c *checker) setup(s uint64, p *hunt.Plan) {
+	net, _ := c.swarm(s)
+	p.Setup = append([]sim.Input{sim.Link{From: "*", To: "*", Config: net}}, lockharness.Setup(clients)...)
+}
+
+// run is one cluster with what watches it.
+type run struct {
+	*lockharness.Cluster
+	rec *trace.Recorder // nil unless the run is recorded
+	cov *hunt.Coverage
+}
+
+// newRun builds a cluster for seed s. record keeps every record, for a report.
+// Shrinking and sweeping only need pass or fail, so they don't.
+func (c *checker) newRun(s uint64, record bool) *run {
+	cfg := c.simConfig(s)
+	r := &run{cov: hunt.NewCoverage()}
+	cfg.Observers = []sim.Observer{r.cov}
+	if record {
+		r.rec = trace.NewRecorder(trace.KeepAll)
+		cfg.Observers = append(cfg.Observers, r.rec)
+	}
+	r.Cluster = lockharness.Build(cfg, clients, retryMs, leaseMs)
+	return r
+}
+
+func (c *checker) build(s uint64, p *hunt.Plan, record bool) (*sim.Sim, *run) {
+	r := c.newRun(s, record)
+	p.Apply(r.Sim)
+	return r.Sim, r
 }
 
 // sweepBuild is build without the start. Sweep starts it.
-func (c *checker) sweepBuild(s uint64) (*sim.Sim, *lockharness.Cluster) {
-	cl := lockharness.Build(c.simConfig(s), clients, retryMs, leaseMs)
-	return cl.Sim, cl
+func (c *checker) sweepBuild(s uint64, record bool) (*sim.Sim, *run) {
+	r := c.newRun(s, record)
+	return r.Sim, r
 }
 
 // failure is a failed check. kind says which oracle caught it, so shrinking
@@ -180,19 +210,17 @@ func runErr(err error) failure {
 	switch {
 	case errors.Is(err, sim.ErrMaxEvents):
 		return failure{"livelock", err}
-	case errors.Is(err, sim.ErrHandlerPanic), errors.Is(err, sim.ErrFaultPanic):
+	case errors.Is(err, sim.ErrProgramFault), errors.Is(err, sim.ErrHarnessPanic):
 		return failure{"panic", err}
-	case errors.Is(err, sim.ErrMessageChanged):
-		return failure{"message", err}
 	case errors.As(err, &inv):
 		return failure{"invariant", err}
 	}
 	return failure{"", err}
 }
 
-func (c *checker) check(s *sim.Sim, cl *lockharness.Cluster) error {
+func (c *checker) check(s *sim.Sim, cl *run) error {
 	only := *checkMode
-	defer c.cover(s)
+	defer c.cover(cl)
 
 	if only != "all" && only != "invariant" {
 		s.ClearInvariants()
@@ -256,25 +284,24 @@ func buggifyNames() []string {
 }
 
 // cover adds the global states of one run to the sweep total.
-func (c *checker) cover(s *sim.Sim) {
+func (c *checker) cover(r *run) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, st := range s.GlobalStates() {
+	for _, st := range r.cov.States() {
 		c.states[st] = true
 	}
 }
 
 // fail shrinks the plan and prints the report. Returns the exit code and the
 // plan it reported.
-func (c *checker) fail(s uint64, plan *sim.Plan, err error) (int, *sim.Plan) {
+func (c *checker) fail(s uint64, plan *hunt.Plan, err error) (int, *hunt.Plan) {
 	small := plan
 	if !*noShrink {
-		c.keep = 0 // shrinking only needs pass or fail, not the story
 		// keep the same kind of failure, or shrinking can trade a liveness
 		// bug for an unrelated invariant one
 		want := kind(err)
-		small = sim.Shrink(plan, func(p *sim.Plan) bool {
-			sm, scl := c.build(s, p)
+		small = hunt.Shrink(plan, func(p *hunt.Plan) bool {
+			sm, scl := c.build(s, p, false)
 			got := c.check(sm, scl)
 			return got != nil && kind(got) == want
 		})
@@ -283,58 +310,56 @@ func (c *checker) fail(s uint64, plan *sim.Plan, err error) (int, *sim.Plan) {
 	}
 
 	// Run it again with the whole trace, for the report.
-	c.keep = sim.KeepAll
-	sm, scl := c.build(s, small)
+	sm, scl := c.build(s, small, true)
 	if smallErr := c.check(sm, scl); smallErr != nil {
 		c.report(s, small, scl, smallErr)
 		return exitViolation, small
 	}
 
 	fmt.Fprintln(os.Stderr, "\nWARNING: the plan does not reproduce. The run is not deterministic, so nothing here can be trusted.")
-	sm, cl := c.build(s, plan)
-	c.check(sm, cl)
+	sm, cl := c.build(s, plan, true)
+	_ = c.check(sm, cl) // run only for the trace; err is the failure to report
 	c.report(s, plan, cl, err)
 	return exitNotRepro, plan
 }
 
-func (c *checker) report(s uint64, plan *sim.Plan, cl *lockharness.Cluster, err error) {
+func (c *checker) report(s uint64, plan *hunt.Plan, cl *run, err error) {
 	w, done := openOut()
 	defer done()
+	// w is buffered: a write error sticks and done reports it once.
+	pf := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
 
-	fmt.Fprintf(w, "\nseed %d\n%s\n\n", s, err)
+	pf("\nseed %d\n%s\n\n", s, err)
 
-	fmt.Fprintf(w, "schedule (%d faults):\n", plan.Len())
-	for _, f := range plan.Faults {
-		fmt.Fprintf(w, "t=%-6d %s\n", f.At, f.Fault)
+	pf("schedule (%d faults):\n", plan.Len())
+	for _, f := range plan.Inputs {
+		pf("t=%-8d %s\n", f.At, f.In)
 	}
 	for _, name := range plan.Buggify {
-		fmt.Fprintf(w, "buggify  %s\n", name)
+		pf("buggify  %s\n", name)
 	}
-	fmt.Fprintln(w)
+	pf("\n")
 
 	writeBuggify(w, cl)
 
-	h := cl.Sim.History()
+	h := cl.History()
 	ok, unknown, open := h.Counts()
-	fmt.Fprintf(w, "history: %d ops, %d ok, %d unknown, %d open\n\n", h.Len(), ok, unknown, open)
+	pf("history: %d ops, %d ok, %d unknown, %d open\n\n", h.Len(), ok, unknown, open)
 
 	switch *traceMode {
 	case "history":
-		fmt.Fprintln(w, "history:")
-		fmt.Fprint(w, h)
+		pf("history:\n%s", h)
 	case "storage":
-		fmt.Fprintln(w, "storage trace:")
-		fmt.Fprintln(w, "a write with no sync after it, then a rollback, is the bug.")
-		fmt.Fprintln(w)
-		cl.Sim.Trace().DumpStorage(w)
+		pf("storage trace:\n")
+		pf("a write with no sync after it, then a rollback, is the bug.\n\n")
+		_ = cl.rec.DumpStorage(w)
 	case "all":
-		cl.Sim.Trace().Dump(w)
+		_ = cl.rec.Dump(w)
 	}
 
 	if *mermaid {
-		fmt.Fprintln(w, "\nmermaid:")
-		fmt.Fprintln(w)
-		cl.Sim.Trace().Mermaid(w, c.nodes, sim.MermaidOpts{SpanTimer: "lease", Anchor: cl.Server})
+		pf("\nmermaid:\n\n")
+		_ = cl.rec.Mermaid(w, c.nodes, trace.MermaidOpts{SpanTimer: "lease", Anchor: cl.Server})
 	}
 
 	if *out != "" {
@@ -342,11 +367,17 @@ func (c *checker) report(s uint64, plan *sim.Plan, cl *lockharness.Cluster, err 
 	}
 }
 
-// openOut returns where the report goes plus a close function. The close is a
-// no-op for stdout: closing it would break every later Printf.
+// openOut returns where the report goes plus a close function that flushes it
+// and says on stderr if any write failed. The close leaves stdout open:
+// closing it would break every later Printf.
 func openOut() (io.Writer, func()) {
 	if *out == "" {
-		return os.Stdout, func() {}
+		b := bufio.NewWriter(os.Stdout)
+		return b, func() {
+			if err := b.Flush(); err != nil {
+				fmt.Fprintf(os.Stderr, "lockcheck: writing the report: %v\n", err)
+			}
+		}
 	}
 	f, err := os.Create(*out)
 	if err != nil {
@@ -355,8 +386,9 @@ func openOut() (io.Writer, func()) {
 	}
 	b := bufio.NewWriter(f)
 	return b, func() {
-		b.Flush()
-		f.Close()
+		if err := errors.Join(b.Flush(), f.Close()); err != nil {
+			fmt.Fprintf(os.Stderr, "lockcheck: writing %s: %v\n", *out, err)
+		}
 	}
 }
 
@@ -364,10 +396,10 @@ func openOut() (io.Writer, func()) {
 func (c *checker) runOne(s uint64) int {
 	plan := c.createPlan(s, sim.NewStream(s, sim.StreamFault))
 
-	sim, cl := c.build(s, plan)
+	sim, cl := c.build(s, plan, false)
 	err := c.check(sim, cl)
 	if err == nil {
-		fmt.Printf("seed %d: clean, %d faults over %d ms\n", s, plan.Len(), until)
+		fmt.Printf("seed %d: clean, %d faults over %d ms\n", s, plan.Len(), until/1000)
 		return 0
 	}
 	code, _ := c.fail(s, plan, err)
@@ -384,7 +416,7 @@ func (c *checker) sweep() int {
 
 	fmt.Printf("sweeping seeds %d..%d\n", from, to-1)
 
-	f, all := sim.Sweep(from, to, c.createPlan, c.sweepBuild, c.check)
+	f, all := hunt.Sweep(from, to, c.createPlan, c.sweepBuild, c.check)
 
 	// If this number stays small while the range grows, the seeds are not
 	// finding new ground.
@@ -396,7 +428,7 @@ func (c *checker) sweep() int {
 	}
 
 	fmt.Printf("failed at seed %d\n", f.Seed)
-	if errors.Is(f.Err, sim.ErrNotReproduced) {
+	if errors.Is(f.Err, hunt.ErrNotReproduced) {
 		// nothing to shrink: the plan passes when run again
 		fmt.Fprintf(os.Stderr, "\nWARNING: %v\nThe run is not deterministic, so nothing here can be trusted.\n", f.Err)
 		return exitNotRepro
@@ -441,17 +473,17 @@ func parseRange(s string) (uint64, uint64, error) {
 	return from, to + 1, nil
 }
 
-func (c *checker) saveCorpus(fails []sim.SeedFailure) error {
+func (c *checker) saveCorpus(fails []hunt.SeedFailure) error {
 	if *corpusPath == "" || len(fails) == 0 {
 		return nil
 	}
 
-	var old []sim.SeedEntry
+	var old []hunt.SeedEntry
 	if f, err := os.Open(*corpusPath); err == nil {
-		old, err = sim.LoadCorpus(f)
-		f.Close()
+		old, err = hunt.LoadCorpus(f)
+		_ = f.Close() // read only: a close error loses nothing
 		switch {
-		case errors.Is(err, sim.ErrCorpusVersion):
+		case errors.Is(err, hunt.ErrCorpusVersion):
 			fmt.Fprintf(os.Stderr, "lockcheck: %v, starting a new corpus\n", err)
 			old = nil
 
@@ -464,11 +496,11 @@ func (c *checker) saveCorpus(fails []sim.SeedFailure) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
-	header := fmt.Sprintf("lockcheck clients=%d retry=%d lease=%d until=%d\n"+
+	header := fmt.Sprintf("lockcheck clients=%d retry=%d lease=%d until=%dus\n"+
 		"network and plan config are drawn per seed (swarm)", clients, retryMs, leaseMs, until)
-	return sim.SaveCorpus(f, header, sim.MergeCorpus(old, fails))
+	// The close error counts: the corpus is not saved until it succeeds.
+	return errors.Join(hunt.SaveCorpus(f, header, hunt.MergeCorpus(old, fails)), f.Close())
 }
 
 // rerunCorpus runs only the seeds on file. This is the regression suite
@@ -478,8 +510,8 @@ func (c *checker) rerunCorpus() int {
 		fmt.Fprintf(os.Stderr, "lockcheck: %v\n", err)
 		return exitUsage
 	}
-	entries, err := sim.LoadCorpus(f)
-	f.Close()
+	entries, err := hunt.LoadCorpus(f)
+	_ = f.Close() // read only: a close error loses nothing
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "lockcheck: %v\n", err)
 		return exitUsage
@@ -494,7 +526,8 @@ func (c *checker) rerunCorpus() int {
 		if plan == nil {
 			plan = c.createPlan(e.Seed, sim.NewStream(e.Seed, sim.StreamFault))
 		}
-		if err := c.check(c.build(e.Seed, plan)); err != nil {
+		c.setup(e.Seed, plan)
+		if err := c.check(c.build(e.Seed, plan, false)); err != nil {
 			fmt.Printf("  seed %d still fails: %v\n", e.Seed, err)
 			failed = append(failed, e.Seed)
 		}
@@ -509,13 +542,14 @@ func (c *checker) rerunCorpus() int {
 }
 
 // writeBuggify prints which points the run reached and which fired.
-func writeBuggify(w io.Writer, cl *lockharness.Cluster) {
+func writeBuggify(w io.Writer, cl *run) {
 	counts := cl.Sim.BuggifyCounts()
 	if len(counts) == 0 {
 		return
 	}
 
-	fmt.Fprintln(w, "buggify:")
+	pf := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
+	pf("buggify:\n")
 	for _, b := range counts {
 		mark := " "
 		if b.Seen > 0 && b.Fired == 0 {
@@ -524,7 +558,7 @@ func writeBuggify(w io.Writer, cl *lockharness.Cluster) {
 		if b.Seen == 0 {
 			mark = "!" // never reached: the code did not get there
 		}
-		fmt.Fprintf(w, "  %s %-30s seen=%-6d fired=%d\n", mark, b.Name, b.Seen, b.Fired)
+		pf("  %s %-30s seen=%-6d fired=%d\n", mark, b.Name, b.Seen, b.Fired)
 	}
-	fmt.Fprintln(w)
+	pf("\n")
 }

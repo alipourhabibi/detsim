@@ -2,6 +2,10 @@ package sim
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 /*
@@ -36,273 +40,280 @@ type DelaySpec struct {
 	Spread Duration  // width of the draw, so samples land in [Base, Base+Spread)
 }
 
+// String is the text form of 10.3: const:<us> or uniform:<base>:<spread>.
 func (d DelaySpec) String() string {
 	if d.Kind == DelayConstant {
-		return fmt.Sprintf("delay=constant:%d", d.Base)
+		return fmt.Sprintf("const:%d", d.Base)
 	}
-	return fmt.Sprintf("delay=uniform:%d:%d", d.Base, d.Spread)
+	return fmt.Sprintf("uniform:%d:%d", d.Base, d.Spread)
 }
 
-func (s DelaySpec) build() Delay {
-	if s.Base < 0 {
-		panic(fmt.Sprintf("sim: DelaySpec.Base %d is negative", s.Base))
-	}
-	switch s.Kind {
-	case DelayConstant:
-		return Constant{D: s.Base}
-	case DelayUniform:
-		if s.Spread < 0 {
-			panic(fmt.Sprintf("sim: DelaySpec.Spread %d is negative", s.Spread))
+// parseDelay reads what DelaySpec.String wrote.
+func parseDelay(s string) (DelaySpec, error) {
+	parts := strings.Split(s, ":")
+	num := func(p string) (Duration, error) {
+		n, err := strconv.ParseInt(p, 10, 64)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("bad delay %q", s)
 		}
-		return Uniform{Base: s.Base, Spread: s.Spread}
-	default:
-		panic(fmt.Sprintf("sim: unknown delay kind %d", s.Kind))
+		return Duration(n), nil
 	}
-}
-
-type Delay interface {
-	Sample(r Rand) Duration
-}
-
-type Constant struct {
-	D Duration
-}
-
-func (c Constant) Sample(Rand) Duration {
-	return c.D
-}
-
-type Uniform struct {
-	Base   Duration
-	Spread Duration
-}
-
-func (u Uniform) Sample(r Rand) Duration {
-	if u.Spread <= 0 {
-		return Duration(u.Base)
+	switch {
+	case len(parts) == 2 && parts[0] == "const":
+		b, err := num(parts[1])
+		return DelaySpec{Kind: DelayConstant, Base: b}, err
+	case len(parts) == 3 && parts[0] == "uniform":
+		b, err1 := num(parts[1])
+		sp, err2 := num(parts[2])
+		if err1 != nil || err2 != nil {
+			return DelaySpec{}, fmt.Errorf("bad delay %q", s)
+		}
+		return DelaySpec{Kind: DelayUniform, Base: b, Spread: sp}, nil
 	}
-	return u.Base + Duration(r.Int64N(int64(u.Spread)))
+	return DelaySpec{}, fmt.Errorf("bad delay %q", s)
+}
+
+func (d DelaySpec) check() error {
+	if d.Base < 0 || d.Spread < 0 || d.Kind > DelayUniform {
+		return fmt.Errorf("bad delay %s", d)
+	}
+	return nil
+}
+
+// Sample draws one delay. A constant delay takes no draw.
+func (d DelaySpec) Sample(r Rand) Duration {
+	if d.Kind == DelayConstant || d.Spread <= 0 {
+		return d.Base
+	}
+	return d.Base + Duration(r.Int64N(int64(d.Spread)))
+}
+
+// LinkConfig is what a link does to a message: delay, loss and duplication in
+// parts per million, and FIFO or reordering.
+type LinkConfig struct {
+	Delay   DelaySpec
+	LossPPM uint32
+	DupPPM  uint32
+	Reorder bool
+}
+
+// defaultLink is the base of a link no Link input matches: 1 ms, FIFO,
+// perfect. Zero delay invites tight loops.
+var defaultLink = LinkConfig{Delay: DelaySpec{Kind: DelayConstant, Base: Millisecond}}
+
+// loopback is a machine's link to itself: instant, perfect, and not matched
+// by selectors, so * * 40ms doesn't slow a machine's own traffic.
+var loopback = LinkConfig{}
+
+// overlay is what faults lay over a link's base. A nil field leaves the base
+// value.
+type overlay struct {
+	loss, dup *uint32
+	reorder   *bool
+}
+
+func (o overlay) on(c LinkConfig) LinkConfig {
+	if o.loss != nil {
+		c.LossPPM = *o.loss
+	}
+	if o.dup != nil {
+		c.DupPPM = *o.dup
+	}
+	if o.reorder != nil {
+		c.Reorder = *o.reorder
+	}
+	return c
 }
 
 type link struct {
-	delay      Delay
-	lossPPM    uint32 // parts per million for percentage
-	dupPPM     uint32
-	reordering bool
-
-	lastArrival Time // FIFO cursor
-
-	epoch uint64 // bumped on connection reset
+	overlay overlay
+	epoch   uint64 // the connection: bumped on a reset
 }
 
 type RuleID uint64
 
-// Reachability is an ordered list of rules, walked in order.
-// Each rule has an ID so it can be removed individually
+// rule is one reachability rule: it blocks every pair it matches. Rules are
+// walked in order and the last match wins, so an allow rule can be added
+// later. A rule is sets of machine names, so it is data.
 type rule struct {
-	id    RuleID
-	pred  func(from, to int, at Time) bool
-	block bool
+	kind     string // partition, isolate or block, for World
+	id       RuleID
+	from, to map[sys.Addr]bool
+	both     bool // also to -> from
+	any      sys.Addr
+	block    bool
 }
 
+func (r rule) matches(from, to sys.Addr) bool {
+	if r.any != "" {
+		return from == r.any || to == r.any
+	}
+	if r.from[from] && r.to[to] {
+		return true
+	}
+	return r.both && r.from[to] && r.to[from]
+}
+
+type pair struct{ from, to sys.Addr }
+
+// Network holds every link, made the first time a pair talks, the Link
+// inputs that give links their base, and the reachability rules.
 type Network struct {
-	links [][]link // indexed by node index
-	index map[int]nodeIdx
-	order []int // sorted node ids
+	links  map[pair]*link
+	bases  []Link // Link inputs in the order they were applied
+	labels func(sys.Addr) map[string]string
 
 	rules  []rule
 	nextID RuleID
-
-	config NetworkConfig
 }
 
-type NetworkConfig struct {
-	Delay          DelaySpec // serializable description, not the Delay interface
-	LossPPM        uint32
-	DuplicationPPM uint32
-	IsReordering   bool // default is FIFO
-}
-
-func (n NetworkConfig) String() string {
-	return fmt.Sprintf("net %s loss=%d dup=%d reorder=%t",
-		n.Delay, n.LossPPM, n.DuplicationPPM, n.IsReordering)
-}
-
-// Creates a new network struct with all links to default values
-func newNetwork(
-	config NetworkConfig,
-	order []int,
-	index map[int]nodeIdx,
-) *Network {
-	links := make([][]link, len(order))
-	d := config.Delay.build()
-	for i := range links {
-		links[i] = make([]link, len(order))
-		for j := range len(links[i]) {
-			links[i][j] = link{
-				delay:      d,
-				reordering: config.IsReordering,
-				lossPPM:    config.LossPPM,
-				dupPPM:     config.DuplicationPPM,
-			}
-		}
-
-	}
+func newNetwork(labels func(sys.Addr) map[string]string) *Network {
 	return &Network{
-		links:  links,
-		config: config,
-		index:  index,
-		order:  order,
-		nextID: 1, // rule(0): heal everything
+		links:  map[pair]*link{},
+		labels: labels,
+		nextID: 1, // rule 0: heal everything
 	}
 }
 
-func (n *Network) idx(id int) nodeIdx {
-	i, ok := n.index[id]
+// matchSel says if selector sel names machine m: *, the name, or key=value
+// for a label. The outside matches * and @outside.
+func (n *Network) matchSel(sel string, m sys.Addr) bool {
+	if sel == "*" || sel == string(m) {
+		return true
+	}
+	k, v, ok := strings.Cut(sel, "=")
+	return ok && m != sys.Outside && n.labels(m)[k] == v
+}
+
+func (n *Network) link(from, to sys.Addr) *link {
+	p := pair{from, to}
+	l, ok := n.links[p]
 	if !ok {
-		panic(fmt.Sprintf("sim: unknown node %d", id))
+		l = &link{}
+		n.links[p] = l
 	}
-	return i
+	return l
 }
 
-// creates a lookup table for existence of given ids in whole sim ids
-func (n *Network) nodeSet(ids []int) []bool {
-	lookup := make([]bool, len(n.order))
-	for _, id := range ids {
-		lookup[n.idx(id)] = true
+// config is the link's base, from the last matching Link input, with the
+// fault overlay on top. Selectors are checked now, against the machines that
+// exist now, so a machine booted later gets the rules that match it.
+func (n *Network) config(from, to sys.Addr) LinkConfig {
+	if from == to {
+		return loopback
 	}
-	return lookup
+	base := defaultLink
+	for _, b := range n.bases {
+		if n.matchSel(b.From, from) && n.matchSel(b.To, to) {
+			base = b.Config
+		}
+	}
+	return n.link(from, to).overlay.on(base)
 }
 
-func (n *Network) link(from, to int) *link {
-	fromIndex, ok := n.index[from]
-	if !ok {
-		panic(fmt.Sprintf("sim: no link for %d", from))
+func (n *Network) reachable(from, to sys.Addr) bool {
+	if from == to {
+		return true // loopback is never blocked.
 	}
-	toIndex, ok := n.index[to]
-	if !ok {
-		panic(fmt.Sprintf("sim: no link for %d", to))
-	}
-	return &n.links[fromIndex][toIndex]
-}
-
-// pred: does this rule match?
-// block: what to do on match
-// let you writing an allow rule that punches a hole through a block
-// a bridge node reaching both sides of a partition,
-// which is the topology that produces the nastiest split-brain cases
-func (n *Network) reachable(from, to int, at Time) bool {
 	ok := true
 	for _, r := range n.rules {
-		if r.pred(from, to, at) {
+		if r.matches(from, to) {
 			ok = !r.block // last match wins
 		}
 	}
 	return ok
 }
 
-func (n *Network) addRule(pred func(from, to int, at Time) bool, block bool) RuleID {
-	id := n.nextID
-	n.nextID++
-	n.rules = append(n.rules, rule{
-		id:    id,
-		pred:  pred,
-		block: block,
-	})
-	return id
+func set(ms []sys.Addr) map[sys.Addr]bool {
+	out := make(map[sys.Addr]bool, len(ms))
+	for _, m := range ms {
+		out[m] = true
+	}
+	return out
 }
 
-func (n *Network) removeRule(id RuleID) {
+func (n *Network) addRule(r rule) RuleID {
+	r.id = n.nextID
+	r.block = true
+	n.nextID++
+	n.rules = append(n.rules, r)
+	return r.id
+}
+
+func (n *Network) partition(a, b []sys.Addr) RuleID {
+	return n.addRule(rule{kind: "partition", from: set(a), to: set(b), both: true})
+}
+
+func (n *Network) block(from, to []sys.Addr) RuleID {
+	return n.addRule(rule{kind: "block", from: set(from), to: set(to)})
+}
+
+func (n *Network) isolate(m sys.Addr) RuleID {
+	return n.addRule(rule{kind: "isolate", any: m})
+}
+
+// heal removes one rule, or with 0 every rule and every overlay, so each link
+// has its own base again. false if there is no such rule.
+func (n *Network) heal(id RuleID) bool {
+	if id == 0 {
+		n.rules = n.rules[:0]
+		for _, l := range n.links {
+			l.overlay = overlay{}
+		}
+		return true
+	}
 	for i, r := range n.rules {
 		if r.id == id {
 			n.rules = append(n.rules[:i], n.rules[i+1:]...)
-			break
+			return true
 		}
 	}
+	return false
 }
 
-func (n *Network) partition(a, b []int) RuleID {
-	setA := n.nodeSet(a)
-	setB := n.nodeSet(b)
-	for i := range setA {
-		if setA[i] && setB[i] {
-			panic(fmt.Sprintf("sim: partition: node %d on both sides", n.order[i]))
-		}
-	}
-	return n.addRule(func(from, to int, at Time) bool {
-		f, t := n.idx(from), n.idx(to)
-		return (setA[f] && setB[t]) || (setA[t] && setB[f])
-	}, true)
-}
-
-func (n *Network) blockDirection(src, dst []int) RuleID {
-	out := n.nodeSet(src)
-	in := n.nodeSet(dst)
-	return n.addRule(func(from, to int, at Time) bool {
-		return out[n.idx(from)] && in[n.idx(to)]
-	}, true)
-}
-
-func (n *Network) isolate(node int) RuleID {
-	i := n.idx(node)
-	return n.addRule(func(from, to int, _ Time) bool {
-		return n.idx(from) == i || n.idx(to) == i
-	}, true)
-}
-
-func (n *Network) heal(id RuleID) {
-	if id == 0 {
-		n.healAll()
-		return
-	}
-	n.removeRule(id)
-}
-
-// healAll removes every rule and puts every link back to the NetworkConfig
-// values, dropping per-link changes made by faults.
-func (n *Network) healAll() {
+// quiesce makes the network perfect, for liveness checks: no rules, and loss
+// 0, dup 0 and FIFO on every link. Delay stays.
+func (n *Network) quiesce(machines []sys.Addr) {
 	n.rules = n.rules[:0]
-	for i := range n.links {
-		for j := range n.links[i] {
-			l := &n.links[i][j]
-			l.lossPPM = n.config.LossPPM
-			l.dupPPM = n.config.DuplicationPPM
-			l.reordering = n.config.IsReordering
+	var zero uint32
+	fifo := false
+	perfect := overlay{loss: &zero, dup: &zero, reorder: &fifo}
+	all := append([]sys.Addr{sys.Outside}, machines...)
+	for _, a := range all {
+		for _, b := range all {
+			if a != b {
+				n.link(a, b).overlay = perfect
+			}
 		}
 	}
 }
 
-func (n *Network) perfectify() {
-	n.rules = n.rules[:0]
-	for i := range n.links {
-		for j := range n.links[i] {
-			l := &n.links[i][j]
-			l.lossPPM = 0
-			l.dupPPM = 0
-			l.reordering = false
+// degrade lays d over every link whose ends match its selectors.
+func (n *Network) degrade(d Degrade, machines []sys.Addr) {
+	all := append([]sys.Addr{sys.Outside}, machines...)
+	for _, a := range all {
+		for _, b := range all {
+			if a == b || !n.matchSel(d.From, a) || !n.matchSel(d.To, b) {
+				continue
+			}
+			o := &n.link(a, b).overlay
+			if d.Loss != nil {
+				o.loss = d.Loss
+			}
+			if d.Dup != nil {
+				o.dup = d.Dup
+			}
+			if d.Reorder != nil {
+				o.reorder = d.Reorder
+			}
 		}
 	}
 }
 
-// resetConnection models a TCP reset. A connection carries both directions,
-// so both links lose everything in flight and restart FIFO ordering from here.
-func (n *Network) resetConnection(a, b int) {
-	for _, l := range []*link{n.link(a, b), n.link(b, a)} {
-		l.epoch++
-		l.lastArrival = 0
-	}
-}
-
-func (n *Network) setLoss(from, to int, ppm uint32) {
-	l := n.link(from, to)
-	l.lossPPM = ppm
-}
-
-func (n *Network) setDup(from, to int, ppm uint32) {
-	l := n.link(from, to)
-	l.dupPPM = ppm
-}
-
-func (n *Network) setReordering(from, to int, on bool) {
-	n.link(from, to).reordering = on
+// reset models a TCP reset. A connection carries both directions, so every
+// flow between the two machines loses what is in flight, and starts FIFO
+// ordering again from here.
+func (n *Network) reset(a, b sys.Addr) {
+	n.link(a, b).epoch++
+	n.link(b, a).epoch++
 }

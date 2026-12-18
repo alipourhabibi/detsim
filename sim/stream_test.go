@@ -1,35 +1,37 @@
 package sim
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/alipourhabibi/detsim/sys"
+)
 
 func TestStreamsAreIndependent(t *testing.T) {
 	delays := func(withExtraFault bool) []Time {
 		cfg := testConfig(5)
-		cfg.NetworkConfig = NetworkConfig{
+		cfg.net = &LinkConfig{
 			Delay: DelaySpec{Kind: DelayUniform, Base: 10, Spread: 50},
 		}
-		s := New(cfg, []int{0, 1},
-			func(id int) Handler {
-				if id == 0 {
-					return &pingOnTimer{peer: 1}
+		s := newSim(cfg, ids(0, 1),
+			func(id sys.Addr) sys.Program {
+				if id == n(0) {
+					return &pingOnTimer{peer: n(1)}
 				}
-				return NoOpHandler{}
+				return noopProgram{}
 			})
-		s.Start()
+		start(s)
 
 		if withExtraFault {
 			// Consumes the fault stream. Must not move the delay stream.
-			s.ScheduleFault(1, NewPauseFault(1, 1))
+			s.Submit(1, Pause{Machine: n(1), Duration: 1})
 		}
 		if err := s.RunUntil(200); err != nil {
 			t.Fatal(err)
 		}
 
 		var out []Time
-		for _, e := range s.Trace().Entries() {
-			if e.Kind == EnEvent && e.Event.Kind == EvDeliver {
-				out = append(out, e.Event.At)
-			}
+		for _, e := range recs(s).filter(isDelivery) {
+			out = append(out, e.At)
 		}
 		return out
 	}
@@ -49,30 +51,22 @@ func TestStreamsAreIndependent(t *testing.T) {
 	}
 }
 
-func TestPartitionDoesNotShiftLossStream(t *testing.T) {
-	drawsAfter := func(partition bool) int64 {
-		cfg := testConfig(11)
-		cfg.NetworkConfig = NetworkConfig{LossPPM: 300_000}
-		s := New(cfg, []int{0, 1},
-			func(id int) Handler {
-				if id == 0 {
-					return &pingOnTimer{peer: 1}
-				}
-				return NoOpHandler{}
-			})
-		s.Start()
-		if partition {
-			s.network.partition([]int{0}, []int{1})
-		}
-		if err := s.RunUntil(200); err != nil {
-			t.Fatal(err)
-		}
-		return s.streams.loss.Int64N(1 << 40) // stream position after the run
+// A message's stream is a function of the seed, the flow and its number
+// only. Changing any of them changes it.
+func TestMessageStreamID(t *testing.T) {
+	a := messageStreamID("n0@1", "n1@1", 1)
+	if a != messageStreamID("n0@1", "n1@1", 1) {
+		t.Fatal("the same message got two ids")
 	}
-
-	if drawsAfter(false) != drawsAfter(true) {
-		t.Fatal("partitioning changed the loss stream position; loss is being " +
-			"sampled conditionally")
+	for _, b := range []uint64{
+		messageStreamID("n0@1", "n1@1", 2),
+		messageStreamID("n1@1", "n0@1", 1),
+		messageStreamID("n0@2", "n1@1", 1),
+		messageStreamID("n0@1n", "1@1", 1),
+	} {
+		if a == b {
+			t.Fatal("two messages share a stream id")
+		}
 	}
 }
 
@@ -81,16 +75,16 @@ func TestPartitionDoesNotShiftLossStream(t *testing.T) {
 func TestStateFoldOrderIsStable(t *testing.T) {
 	run := func() uint64 {
 		cfg := testConfig(13)
-		cfg.TraceLevel = TraceHashEventsAndState
-		s := New(cfg, []int{9, 3, 7, 1},
-			func(id int) Handler {
-				peer := 1
-				if id == 1 {
-					peer = 3
+		cfg.HashState = true
+		s := newSim(cfg, ids(9, 3, 7, 1),
+			func(id sys.Addr) sys.Program {
+				peer := n(1)
+				if id == n(1) {
+					peer = n(3)
 				}
 				return &pingOnTimer{peer: peer}
 			})
-		s.Start()
+		start(s)
 		if err := s.RunUntil(200); err != nil {
 			t.Fatal(err)
 		}

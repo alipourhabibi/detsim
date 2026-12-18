@@ -1,6 +1,10 @@
 package sim
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/alipourhabibi/detsim/sys"
+)
 
 type EffectKind uint8
 
@@ -11,6 +15,10 @@ const (
 	EfSetTimer
 	EfSend
 	EfDelete
+	EfSpawn
+	EfKill
+	EfCreateVolume
+	EfDeleteVolume
 )
 
 func (k EffectKind) String() string {
@@ -27,6 +35,14 @@ func (k EffectKind) String() string {
 		return "send"
 	case EfDelete:
 		return "delete"
+	case EfSpawn:
+		return "spawn"
+	case EfKill:
+		return "kill"
+	case EfCreateVolume:
+		return "createVolume"
+	case EfDeleteVolume:
+		return "deleteVolume"
 	}
 	return fmt.Sprintf("EfUnknown(%d)", uint8(k))
 }
@@ -42,7 +58,7 @@ func (e Effect) String() string {
 	case EfSetTimer:
 		return fmt.Sprintf("setTimer %q after=%d", e.Name, e.After)
 	case EfSend:
-		return fmt.Sprintf("send ->%d %v", e.To, e.Msg)
+		return fmt.Sprintf("send ->%s %s", e.To, FormatData(e.Data))
 	case EfDelete:
 		return fmt.Sprintf("delete %q", e.Key)
 	default:
@@ -52,8 +68,9 @@ func (e Effect) String() string {
 
 type Effect struct {
 	Kind  EffectKind
-	To    int
-	Msg   Message
+	To    sys.Addr      // EfSend, EfKill; EfSpawn: the child's address
+	Spec  sys.SpawnSpec // EfSpawn
+	Data  []byte        // EfSend: the body, already copied
 	Name  string
 	After Duration
 	Key   string

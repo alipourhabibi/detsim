@@ -6,10 +6,16 @@ type fakeNet struct{ n int }
 
 func (f *fakeNet) Send(int, Ball) { f.n++ }
 
-// Equal must agree with HashInto, which includes IsPing
-func TestBallEqualChecksIsPing(t *testing.T) {
-	if (Ball{Round: 3, IsPing: true}).Equal(Ball{Round: 3, IsPing: false}) {
-		t.Fatal("ping and pong of the same round are Equal")
+// the wire form keeps IsPing, and reads back what it wrote
+func TestBallRoundTrip(t *testing.T) {
+	for _, b := range []Ball{{Round: 3, IsPing: true}, {Round: 3}, {Round: 1 << 63}} {
+		got, err := Decode(Encode(b))
+		if err != nil || got != b {
+			t.Fatalf("Decode(Encode(%+v)) = %+v, %v", b, got, err)
+		}
+	}
+	if _, err := Decode([]byte("ping x")); err == nil {
+		t.Fatal("a bad ball decoded")
 	}
 }
 
