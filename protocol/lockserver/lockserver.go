@@ -216,7 +216,7 @@ func (s *Server) OnAcquire(from int, m Acquire) {
 		return // held by someone else. The client backs off and retries.
 	}
 	s.recordOwner(from, m.Attempt)
-	s.transport.Send(from, Granted{Attempt: m.Attempt})
+	s.transport.Send(from, Granted(m))
 }
 
 func (s *Server) OnRelease(from int, m Release) {

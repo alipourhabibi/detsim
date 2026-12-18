@@ -51,16 +51,18 @@ func SaveCorpus(w io.Writer, header string, entries []SeedEntry) error {
 		}
 	})
 
+	// bufio keeps the first write error and Flush returns it, so the writes
+	// below skip their own checks.
 	bw := bufio.NewWriter(w)
 
-	fmt.Fprintf(bw, "version %d engine %d\n", corpusVersion, sim.Version)
+	_, _ = fmt.Fprintf(bw, "version %d engine %d\n", corpusVersion, sim.Version)
 	for line := range strings.Lines(header) {
-		fmt.Fprintf(bw, "# %s", line)
+		_, _ = fmt.Fprintf(bw, "# %s", line)
 		if !strings.HasSuffix(line, "\n") {
-			fmt.Fprintln(bw)
+			_, _ = fmt.Fprintln(bw)
 		}
 	}
-	fmt.Fprintln(bw)
+	_, _ = fmt.Fprintln(bw)
 
 	var last uint64
 	first := true
@@ -72,22 +74,22 @@ func SaveCorpus(w io.Writer, header string, entries []SeedEntry) error {
 
 		// One line each
 		reason := strings.TrimSpace(strings.SplitN(e.Reason, "\n", 2)[0])
-		fmt.Fprintf(bw, "%d\t%s\n", e.Seed, reason)
+		_, _ = fmt.Fprintf(bw, "%d\t%s\n", e.Seed, reason)
 
 		// The plan goes under its seed, one tab in. An empty plan still gets a
 		// line, or it loads back as nil and the rerun draws a new plan.
 		if e.Plan != nil && e.Plan.Len() == 0 && e.Plan.BuggifyLen() == 0 {
-			fmt.Fprintln(bw, "\tplan empty")
+			_, _ = fmt.Fprintln(bw, "\tplan empty")
 		}
 		if e.Plan != nil {
 			for _, f := range e.Plan.Inputs {
-				fmt.Fprintf(bw, "\tt=%d %s\n", f.At, f.In)
+				_, _ = fmt.Fprintf(bw, "\tt=%d %s\n", f.At, f.In)
 			}
 			for _, sk := range e.Plan.Skew {
-				fmt.Fprintf(bw, "\tskew %s %d\n", sk.Machine, sk.Skew)
+				_, _ = fmt.Fprintf(bw, "\tskew %s %d\n", sk.Machine, sk.Skew)
 			}
 			for _, name := range e.Plan.Buggify {
-				fmt.Fprintf(bw, "\tbuggify %s\n", name)
+				_, _ = fmt.Fprintf(bw, "\tbuggify %s\n", name)
 			}
 		}
 	}

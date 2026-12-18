@@ -96,7 +96,7 @@ func (n *Node) OnMessage(from int, msg any) {
 	switch m := msg.(type) {
 	case Ping:
 		n.PingsReceived++
-		n.transport.Send(from, Pong{Round: m.Round})
+		n.transport.Send(from, Pong(m))
 	case Pong:
 		n.PongsReceived++
 	}

@@ -318,7 +318,7 @@ func (c *checker) fail(s uint64, plan *hunt.Plan, err error) (int, *hunt.Plan) {
 
 	fmt.Fprintln(os.Stderr, "\nWARNING: the plan does not reproduce. The run is not deterministic, so nothing here can be trusted.")
 	sm, cl := c.build(s, plan, true)
-	c.check(sm, cl)
+	_ = c.check(sm, cl) // run only for the trace; err is the failure to report
 	c.report(s, plan, cl, err)
 	return exitNotRepro, plan
 }
@@ -326,41 +326,40 @@ func (c *checker) fail(s uint64, plan *hunt.Plan, err error) (int, *hunt.Plan) {
 func (c *checker) report(s uint64, plan *hunt.Plan, cl *run, err error) {
 	w, done := openOut()
 	defer done()
+	// w is buffered: a write error sticks and done reports it once.
+	pf := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
 
-	fmt.Fprintf(w, "\nseed %d\n%s\n\n", s, err)
+	pf("\nseed %d\n%s\n\n", s, err)
 
-	fmt.Fprintf(w, "schedule (%d faults):\n", plan.Len())
+	pf("schedule (%d faults):\n", plan.Len())
 	for _, f := range plan.Inputs {
-		fmt.Fprintf(w, "t=%-8d %s\n", f.At, f.In)
+		pf("t=%-8d %s\n", f.At, f.In)
 	}
 	for _, name := range plan.Buggify {
-		fmt.Fprintf(w, "buggify  %s\n", name)
+		pf("buggify  %s\n", name)
 	}
-	fmt.Fprintln(w)
+	pf("\n")
 
 	writeBuggify(w, cl)
 
 	h := cl.History()
 	ok, unknown, open := h.Counts()
-	fmt.Fprintf(w, "history: %d ops, %d ok, %d unknown, %d open\n\n", h.Len(), ok, unknown, open)
+	pf("history: %d ops, %d ok, %d unknown, %d open\n\n", h.Len(), ok, unknown, open)
 
 	switch *traceMode {
 	case "history":
-		fmt.Fprintln(w, "history:")
-		fmt.Fprint(w, h)
+		pf("history:\n%s", h)
 	case "storage":
-		fmt.Fprintln(w, "storage trace:")
-		fmt.Fprintln(w, "a write with no sync after it, then a rollback, is the bug.")
-		fmt.Fprintln(w)
-		cl.rec.DumpStorage(w)
+		pf("storage trace:\n")
+		pf("a write with no sync after it, then a rollback, is the bug.\n\n")
+		_ = cl.rec.DumpStorage(w)
 	case "all":
-		cl.rec.Dump(w)
+		_ = cl.rec.Dump(w)
 	}
 
 	if *mermaid {
-		fmt.Fprintln(w, "\nmermaid:")
-		fmt.Fprintln(w)
-		cl.rec.Mermaid(w, c.nodes, trace.MermaidOpts{SpanTimer: "lease", Anchor: cl.Server})
+		pf("\nmermaid:\n\n")
+		_ = cl.rec.Mermaid(w, c.nodes, trace.MermaidOpts{SpanTimer: "lease", Anchor: cl.Server})
 	}
 
 	if *out != "" {
@@ -368,11 +367,17 @@ func (c *checker) report(s uint64, plan *hunt.Plan, cl *run, err error) {
 	}
 }
 
-// openOut returns where the report goes plus a close function. The close is a
-// no-op for stdout: closing it would break every later Printf.
+// openOut returns where the report goes plus a close function that flushes it
+// and says on stderr if any write failed. The close leaves stdout open:
+// closing it would break every later Printf.
 func openOut() (io.Writer, func()) {
 	if *out == "" {
-		return os.Stdout, func() {}
+		b := bufio.NewWriter(os.Stdout)
+		return b, func() {
+			if err := b.Flush(); err != nil {
+				fmt.Fprintf(os.Stderr, "lockcheck: writing the report: %v\n", err)
+			}
+		}
 	}
 	f, err := os.Create(*out)
 	if err != nil {
@@ -381,8 +386,9 @@ func openOut() (io.Writer, func()) {
 	}
 	b := bufio.NewWriter(f)
 	return b, func() {
-		b.Flush()
-		f.Close()
+		if err := errors.Join(b.Flush(), f.Close()); err != nil {
+			fmt.Fprintf(os.Stderr, "lockcheck: writing %s: %v\n", *out, err)
+		}
 	}
 }
 
@@ -475,7 +481,7 @@ func (c *checker) saveCorpus(fails []hunt.SeedFailure) error {
 	var old []hunt.SeedEntry
 	if f, err := os.Open(*corpusPath); err == nil {
 		old, err = hunt.LoadCorpus(f)
-		f.Close()
+		_ = f.Close() // read only: a close error loses nothing
 		switch {
 		case errors.Is(err, hunt.ErrCorpusVersion):
 			fmt.Fprintf(os.Stderr, "lockcheck: %v, starting a new corpus\n", err)
@@ -490,11 +496,11 @@ func (c *checker) saveCorpus(fails []hunt.SeedFailure) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
 	header := fmt.Sprintf("lockcheck clients=%d retry=%d lease=%d until=%dus\n"+
 		"network and plan config are drawn per seed (swarm)", clients, retryMs, leaseMs, until)
-	return hunt.SaveCorpus(f, header, hunt.MergeCorpus(old, fails))
+	// The close error counts: the corpus is not saved until it succeeds.
+	return errors.Join(hunt.SaveCorpus(f, header, hunt.MergeCorpus(old, fails)), f.Close())
 }
 
 // rerunCorpus runs only the seeds on file. This is the regression suite
@@ -505,7 +511,7 @@ func (c *checker) rerunCorpus() int {
 		return exitUsage
 	}
 	entries, err := hunt.LoadCorpus(f)
-	f.Close()
+	_ = f.Close() // read only: a close error loses nothing
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "lockcheck: %v\n", err)
 		return exitUsage
@@ -542,7 +548,8 @@ func writeBuggify(w io.Writer, cl *run) {
 		return
 	}
 
-	fmt.Fprintln(w, "buggify:")
+	pf := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
+	pf("buggify:\n")
 	for _, b := range counts {
 		mark := " "
 		if b.Seen > 0 && b.Fired == 0 {
@@ -551,7 +558,7 @@ func writeBuggify(w io.Writer, cl *run) {
 		if b.Seen == 0 {
 			mark = "!" // never reached: the code did not get there
 		}
-		fmt.Fprintf(w, "  %s %-30s seen=%-6d fired=%d\n", mark, b.Name, b.Seen, b.Fired)
+		pf("  %s %-30s seen=%-6d fired=%d\n", mark, b.Name, b.Seen, b.Fired)
 	}
-	fmt.Fprintln(w)
+	pf("\n")
 }

@@ -139,13 +139,14 @@ func (t *Recorder) Lanes(w io.Writer, machines []sys.Addr) error {
 		col[id] = i
 	}
 	const width = 14
+	ew := &errWriter{w: w}
 
 	// header
-	fmt.Fprintf(w, "%-8s", "time")
+	ew.printf("%-8s", "time")
 	for _, id := range machines {
-		fmt.Fprintf(w, "%-*s", width, string(id))
+		ew.printf("%-*s", width, string(id))
 	}
-	fmt.Fprintln(w)
+	ew.printf("\n")
 
 	for _, r := range t.Records() {
 		line := []rune(strings.Repeat(" ", width*len(machines)))
@@ -218,12 +219,12 @@ func (t *Recorder) Lanes(w io.Writer, machines []sys.Addr) error {
 		}
 
 		if whole != "" {
-			fmt.Fprintf(w, "%-8d%s\n", r.At, whole)
+			ew.printf("%-8d%s\n", r.At, whole)
 			continue
 		}
-		fmt.Fprintf(w, "%-8d%s\n", r.At, strings.TrimRight(string(line), " "))
+		ew.printf("%-8d%s\n", r.At, strings.TrimRight(string(line), " "))
 	}
-	return nil
+	return ew.err
 }
 
 // MermaidOpts keeps protocol names out of the trace code.
@@ -241,9 +242,10 @@ type MermaidOpts struct {
 // twenty identical Acquire arrows say nothing that one arrow and a count does
 // not.
 func (t *Recorder) Mermaid(w io.Writer, machines []sys.Addr, opts MermaidOpts) error {
-	fmt.Fprintln(w, "sequenceDiagram")
+	ew := &errWriter{w: w}
+	ew.printf("sequenceDiagram\n")
 	for _, id := range machines {
-		fmt.Fprintf(w, "  participant %s\n", id)
+		ew.printf("  participant %s\n", id)
 	}
 
 	type arrow struct {
@@ -261,14 +263,14 @@ func (t *Recorder) Mermaid(w io.Writer, machines []sys.Addr, opts MermaidOpts) e
 	// since the last printed line, so gaps are visible.
 	line := func(at sim.Time, format string, args ...any) {
 		if at != lastAt {
-			fmt.Fprintf(w, "  Note over %s: t=%d\n", opts.Anchor, at)
+			ew.printf("  Note over %s: t=%d\n", opts.Anchor, at)
 			lastAt = at
 		}
-		fmt.Fprintf(w, format, args...)
+		ew.printf(format, args...)
 	}
 	flush := func() {
 		if repeatN > 1 {
-			fmt.Fprintf(w, "  Note over %s: (%s x%d)\n", opts.Anchor, repeat.label, repeatN)
+			ew.printf("  Note over %s: (%s x%d)\n", opts.Anchor, repeat.label, repeatN)
 		}
 		repeatN, repeat = 0, arrow{}
 	}
@@ -337,5 +339,18 @@ func (t *Recorder) Mermaid(w io.Writer, machines []sys.Addr, opts MermaidOpts) e
 		}
 	}
 	flush()
-	return nil
+	return ew.err
+}
+
+// errWriter keeps the first write error, so a long print checks it once at
+// the end.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (e *errWriter) printf(format string, args ...any) {
+	if e.err == nil {
+		_, e.err = fmt.Fprintf(e.w, format, args...)
+	}
 }

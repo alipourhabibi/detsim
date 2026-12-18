@@ -10,7 +10,7 @@ import (
 	"github.com/alipourhabibi/detsim/trace"
 )
 
-var fakeErr = errors.New("fake failure")
+var errFake = errors.New("fake failure")
 
 func trivialBuild(seed uint64, _ bool) (*sim.Sim, uint64) {
 	return newSim(testConfig(seed), ids(0, 1), noop), seed
@@ -51,7 +51,7 @@ func TestSweepReportsLowestFailingSeed(t *testing.T) {
 
 	check := func(_ *sim.Sim, seed uint64) error {
 		if failing[seed] {
-			return fakeErr
+			return errFake
 		}
 		return nil
 	}
@@ -70,7 +70,7 @@ func TestSweepReturnsEveryFailingSeed(t *testing.T) {
 
 	check := func(_ *sim.Sim, seed uint64) error {
 		if failing[seed] {
-			return fakeErr
+			return errFake
 		}
 		return nil
 	}
@@ -83,7 +83,7 @@ func TestSweepReturnsEveryFailingSeed(t *testing.T) {
 		if !failing[sf.Seed] {
 			t.Errorf("seed %d reported as failing but should have passed", sf.Seed)
 		}
-		if !errors.Is(sf.Err, fakeErr) {
+		if !errors.Is(sf.Err, errFake) {
 			t.Errorf("seed %d carries %v, want the check's error", sf.Seed, sf.Err)
 		}
 	}
@@ -111,7 +111,7 @@ func TestSweepFailureIsReproducible(t *testing.T) {
 			return err
 		}
 		if r.seed == 3 {
-			return fakeErr
+			return errFake
 		}
 		return nil
 	}
@@ -132,7 +132,7 @@ func TestSweepFailureIsReproducible(t *testing.T) {
 	if f.Ctx.seed != 3 {
 		t.Fatalf("failure carries context %d, want the failing seed", f.Ctx.seed)
 	}
-	if !errors.Is(f.Err, fakeErr) {
+	if !errors.Is(f.Err, errFake) {
 		t.Fatalf("failure carries %v, want the check's error", f.Err)
 	}
 }
@@ -147,7 +147,7 @@ func TestSweepReportsGeneratedPlan(t *testing.T) {
 		return generated
 	}
 
-	f, _ := Sweep(1, 2, gen, trivialBuild, func(*sim.Sim, uint64) error { return fakeErr })
+	f, _ := Sweep(1, 2, gen, trivialBuild, func(*sim.Sim, uint64) error { return errFake })
 
 	if f == nil || f.Plan != generated {
 		t.Fatal("failure carries a different plan than gen produced")
@@ -167,7 +167,7 @@ func TestSweepKeepsTraceOnlyForTheFailure(t *testing.T) {
 		kept = append(kept, r.len())
 		mu.Unlock()
 		if r.seed == 3 {
-			return fakeErr
+			return errFake
 		}
 		return nil
 	}
@@ -225,7 +225,7 @@ func TestSweepIsDeterministic(t *testing.T) {
 func TestSweepListIsSorted(t *testing.T) {
 	check := func(_ *sim.Sim, seed uint64) error {
 		if seed%3 == 0 {
-			return fakeErr
+			return errFake
 		}
 		return nil
 	}
@@ -247,7 +247,7 @@ func TestSweepFlagsFailureThatDoesNotReproduce(t *testing.T) {
 		defer mu.Unlock()
 		calls[seed]++
 		if seed == 5 && calls[seed] == 1 {
-			return fakeErr // only the first time
+			return errFake // only the first time
 		}
 		return nil
 	}

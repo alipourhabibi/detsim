@@ -82,7 +82,7 @@ func messageStreamID(src, dst string, n uint64) uint64 {
 		for i := range len(part) {
 			h = (h ^ uint64(part[i])) * fnvPrime
 		}
-		h = (h ^ 0) * fnvPrime
+		h *= fnvPrime // the 0x00 separator: xor with 0 leaves h as it is
 	}
 	for range 8 {
 		h = (h ^ (n & 0xff)) * fnvPrime

@@ -490,6 +490,6 @@ func pickBuggify(seed uint64, names []string, percent int) []string {
 // buggifyOn is the yes or no for one point.
 func buggifyOn(seed uint64, name string, percent int) bool {
 	h := fnv.New64a()
-	fmt.Fprintf(h, "%d/%s", seed, name)
+	_, _ = fmt.Fprintf(h, "%d/%s", seed, name) // a hash write never fails
 	return h.Sum64()%100 < uint64(percent)
 }

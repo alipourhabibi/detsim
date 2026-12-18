@@ -42,7 +42,7 @@ func TestSameInstantResolvesBySeq(t *testing.T) {
 	got := made[n(0)].names
 	want := []string{"a", "b", "c"}
 	if !slices.Equal(got, want) {
-
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
 
