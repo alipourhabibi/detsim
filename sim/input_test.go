@@ -274,3 +274,26 @@ func TestSendInputAndReplyToOutside(t *testing.T) {
 		t.Fatalf("outside got %+v, want one pong from n0@1", got)
 	}
 }
+
+// Next shows the next event's time without running it, and false once the
+// queue is empty.
+func TestNext(t *testing.T) {
+	s := New(Config{Seed: 1, Loader: Programs{}})
+	if _, ok := s.Next(); ok {
+		t.Fatal("empty sim has a next event")
+	}
+	s.Submit(10, Heal{})
+	h, ev := s.Hash(), s.EventCount()
+	if at, ok := s.Next(); !ok || at != 10 {
+		t.Fatalf("Next = %d, %v; want 10, true", at, ok)
+	}
+	if s.Hash() != h || s.EventCount() != ev || s.Now() != 0 {
+		t.Fatal("Next changed the run")
+	}
+	if err := s.Step(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Next(); ok {
+		t.Fatal("queue drained but Next still has an event")
+	}
+}
