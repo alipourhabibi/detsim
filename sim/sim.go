@@ -197,6 +197,13 @@ func (s *Sim) RunUntilQuiescent() error {
 	}
 }
 
+// Next is the time of the next event in the queue, and false when the queue
+// is empty. It only reads, so a caller can bound a run by steps and by time.
+func (s *Sim) Next() (Time, bool) {
+	e, ok := s.queue.Peek()
+	return e.At, ok
+}
+
 func (s *Sim) Now() Time {
 	return s.now
 }
